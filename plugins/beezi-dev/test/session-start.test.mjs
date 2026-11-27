@@ -546,19 +546,19 @@ const ACME_BANNER = [
 
 test('a platform workspace hiding repos says so and is never sent the remote', async (t) => {
   const { message, probes } = await startIn(t, anonymizedWorkspace('platform', ['repos']));
-  assert.equal(message, [...ACME_BANNER, 'Beezi: this workspace is anonymized.'].join('\n'));
+  assert.equal(message, [...ACME_BANNER, 'Beezi: this workspace receives de-identified data.'].join('\n'));
   assert.equal(probes, 0, 'no /repos/status call when repos is on');
 });
 
 test('a platform workspace with only branches on keeps its repo probe and shows the notice', async (t) => {
   const { message, probes } = await startIn(t, anonymizedWorkspace('platform', ['branches']));
-  assert.equal(message, [...ACME_BANNER, 'Beezi: this workspace is anonymized.'].join('\n'));
+  assert.equal(message, [...ACME_BANNER, 'Beezi: this workspace receives de-identified data.'].join('\n'));
   assert.equal(probes, 1);
 });
 
 test('an anonymized analytics workspace says so too', async (t) => {
   const { message, probes } = await startIn(t, anonymizedWorkspace('analytics', KINDS));
-  assert.equal(message, [...ACME_BANNER, 'Beezi: this workspace is anonymized.'].join('\n'));
+  assert.equal(message, [...ACME_BANNER, 'Beezi: this workspace receives de-identified data.'].join('\n'));
   assert.equal(probes, 0);
 });
 

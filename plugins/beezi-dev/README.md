@@ -272,12 +272,12 @@ The MCP server flushes in the background, with a short attempt at Stop; undelive
 after 14 days. Correlation binds a random installation ID using the default linked account when
 usable, otherwise another linked account. Logging out the last account rotates that ID.
 
-## Anonymization
+## De-identified data
 
 A workspace can hide any of five kinds: **folder and repository names**, **branch names**,
 **computer name**, **account email** and **Session titles**. A hidden name is replaced on this
 machine, before anything is sent, with a made-up value of the form `anon:<kind>:<hex>`: an HMAC-SHA256
-under the key on that workspace's anonymization settings, computed on this machine. Beezi stores only
+under the key on that workspace's de-identified data settings, computed on this machine. Beezi stores only
 the made-up name. The first request after sign-in, or after a settings change, can carry the computer
 name, which Beezi hashes on arrival.
 
