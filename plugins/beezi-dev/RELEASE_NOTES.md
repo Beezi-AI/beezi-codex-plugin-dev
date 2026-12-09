@@ -1,5 +1,10 @@
 # Beezi plugin release notes
 
+## 0.28.9 (2026-12-09) — Less work after every turn
+
+### Improved
+- **Less repeated reading** — with the Beezi hooks installed, the background watcher skips a turn the hooks already saved in full, and during a long turn it leaves the session timeline to the hooks instead of rebuilding it every minute. Token usage still arrives within about a minute; the timeline of a long turn now arrives with the hooks' next 15-minute update or at the turn's end. If Codex closes mid-turn, the watcher sends the timeline itself about 15 minutes later.
+
 ## 0.28.8 (2026-12-09) — A smaller install
 
 ### Improved

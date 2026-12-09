@@ -94,6 +94,17 @@ export function touchHeartbeat(sessionId, deps = {}) {
   return stamp(sessionId, orDefault(deps.fs, fs));
 }
 
+// When a hook last stamped this session (a claim, a turn end or a git boundary), or null with no
+// marker. Read-only: the rollout watcher asks it to tell whether hooks are capturing the session.
+export function heartbeatStampedAt(sessionId, deps = {}) {
+  if (!sessionId) return null;
+  try {
+    return orDefault(deps.fs, fs).statSync(markerFile(sessionId)).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 // The whole gate, as one call, so scripts/checkpoint.mjs stays three obvious lines and the
 // decision itself is unit-testable — nothing in the suite can spawn a hook script.
 //

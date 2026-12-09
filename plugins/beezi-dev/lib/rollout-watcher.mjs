@@ -17,6 +17,7 @@ import { routeAbsentFilesFor } from './upload-worker.mjs';
 import { isQueueFile, isAskFile, isPostableQueueFile, postableQueueNames } from './workspace-queue.mjs';
 import { linkedSessions as _linkedSessions } from './accounts.mjs';
 import { pruneStale as _pruneStale } from './prune.mjs';
+import { heartbeatStampedAt, HEARTBEAT_INTERVAL_MS } from './timing.mjs';
 import { readTrackingState, isLiveTrackingAllowed, isTenantDark, workspaceLinkMs } from './tracking.mjs';
 import { isMultiTenant, tenantsOf } from './workspace.mjs';
 import { usesRules } from './workspace-rules.mjs';
@@ -51,14 +52,16 @@ import {
 // `mtimeMs` on the per-session cursor, and lib/prune.mjs sweeps state/ and queue/ at 14 days, which
 // would make every old rollout look brand new.
 //
-//   { version, sessions: { <sessionId>: { mtimeMs, size, at } },
+//   { version, sessions: { <sessionId>: { mtimeMs, size, at, timelineOwed? } },
 //     children: { <agentThreadId>: { mtimeMs, size, root, at } },
 //     prunedAt, historyAt, updatedAt }
 //
 // IT IS AN OBSERVATION, NOT A CURSOR. It answers one question — "has this file changed since the
 // last time a checkpoint of it SUCCEEDED?" — and is never consulted to decide which LINES to read;
 // lines come from state/<id>.json or the coverage core. It advances ONLY after
-// `checkpointSucceeded()`, so a pass that was locked out, refused to name the session or failed its
+// `checkpointSucceeded()`, or when the session's own state proves ANOTHER writer's checkpoint
+// already committed a read of the file at its current size (a hook's, CX-P1: see planPass), so a
+// pass that was locked out, refused to name the session or failed its
 // delta leaves it alone and the next pass retries; `enqueued === 0` IS success. What is recorded is
 // the observation taken BEFORE the checkpoint ran, never a fresh stat after it — a rollout that grew
 // while its checkpoint was in flight must stay due.
@@ -211,12 +214,18 @@ export function saveObservations(record) {
   }
 }
 
-/** What we last saw for a session, or null. `{ mtimeMs, size, at }`. */
+/**
+ * What we last saw for a session, or null. `{ mtimeMs, size, at, timelineOwed }`. `timelineOwed`:
+ * the last watcher capture left the timeline to the hooks (see planPass).
+ */
 export function observationFor(record, sessionId) {
   const entry = plainObject(((record || {}).sessions || {})[sessionId]);
   if (!entry) return null;
   if (typeof entry.mtimeMs !== 'number' || !isFinite(entry.mtimeMs)) return null;
-  return { mtimeMs: entry.mtimeMs, size: typeof entry.size === 'number' ? entry.size : null, at: orDefault(entry.at, null) };
+  return {
+    mtimeMs: entry.mtimeMs, size: typeof entry.size === 'number' ? entry.size : null, at: orDefault(entry.at, null),
+    timelineOwed: entry.timelineOwed === true,
+  };
 }
 
 export function childObservationFor(record, agentThreadId) {
@@ -228,9 +237,10 @@ export function childObservationFor(record, agentThreadId) {
 
 /**
  * Stamp an observation. `observed` is the stat taken BEFORE the checkpoint, never after — see the
- * header. Called only on durable checkpoint success.
+ * header. Called only on durable checkpoint success — this pass's own, or another writer's that the
+ * session's state proves (planPass `captured`). `timelineOwed`: the capture left the timeline.
  */
-function recordObservation(record, sessionId, observed, nowMs) {
+function recordObservation(record, sessionId, observed, nowMs, timelineOwed) {
   if (!record || !record.sessions) return;
   if (typeof sessionId !== 'string' || !sessionId) return;
   if (!observed || typeof observed.mtimeMs !== 'number') return;
@@ -238,6 +248,7 @@ function recordObservation(record, sessionId, observed, nowMs) {
     mtimeMs: observed.mtimeMs,
     size: typeof observed.size === 'number' ? observed.size : null,
     at: nowMs,
+    ...(timelineOwed === true ? { timelineOwed: true } : {}),
   };
 }
 
@@ -470,6 +481,10 @@ function changedSince(prior, observed) {
  * `cursor` must be an integer, not merely present: a corrupt state file is not a boundary, and
  * treating it as one would send that session down the incremental path from line 0 — the scan
  * from zero R2 forbids — instead of letting coverage decide.
+ *
+ * `capturedSize` reads the same cached state: the rollout size the last checkpoint read up to
+ * (`cursorSize`, saved with the byte cursor), or null. Any writer saves it — a hook, the worker or
+ * this watcher — so equal to the file's size now means a re-run would find nothing new (CX-P1).
  */
 function establishedProbe(deps) {
   const fsImpl = orDefault((deps || {}).fs, fs);
@@ -485,18 +500,26 @@ function establishedProbe(deps) {
     present = null; // no state dir at all: nothing is established
   }
   const cache = new Map();
-  return (sessionId) => {
-    if (present === null || !present.has(sessionId)) return false;
+  // The state with a usable cursor, or null.
+  const cursorState = (sessionId) => {
+    if (present === null || !present.has(sessionId)) return null;
     if (cache.has(sessionId)) return cache.get(sessionId);
-    let ok = false;
+    let state = null;
     try {
-      const state = readImpl(path.join(dir, `${sessionId}.json`), null);
-      ok = !!state && typeof state === 'object' && Number.isInteger(state.cursor);
+      const read = readImpl(path.join(dir, `${sessionId}.json`), null);
+      if (!!read && typeof read === 'object' && Number.isInteger(read.cursor)) state = read;
     } catch {
-      ok = false;
+      state = null;
     }
-    cache.set(sessionId, ok);
-    return ok;
+    cache.set(sessionId, state);
+    return state;
+  };
+  return {
+    isEstablished: (sessionId) => cursorState(sessionId) !== null,
+    capturedSize: (sessionId) => {
+      const state = cursorState(sessionId);
+      return state && Number.isInteger(state.cursorSize) ? state.cursorSize : null;
+    },
   };
 }
 
@@ -504,11 +527,24 @@ function establishedProbe(deps) {
  * Route every discovered session. Pure over its inputs so the whole matrix is testable without a
  * timer, a socket or a real rollout.
  *
- * @returns { due, fresh, quiet, cooling, childrenBySession }
- *   due     established sessions whose file moved — ordered oldest-observation-first, capped.
- *   fresh   unestablished and still moving — path B, the coverage-gated establishment.
- *   quiet   unestablished and still — path C, handed to runAudit(sync).
- *   cooling how many due sessions were held back by their cooldown this pass.
+ * @returns { due, fresh, quiet, cooling, childrenBySession, captured }
+ *   due      established sessions whose file moved — ordered oldest-observation-first, capped.
+ *            Each carries `timeline`: false while a hook is capturing the session.
+ *   fresh    unestablished and still moving — path B, the coverage-gated establishment.
+ *   quiet    unestablished and still — path C, handed to runAudit(sync).
+ *   cooling  how many due sessions were held back by their cooldown this pass.
+ *   captured `{ entry, timelineOwed }` for sessions another checkpoint already read in full:
+ *            observed, never checkpointed.
+ *
+ * HOOKS AND THE WATCHER (CX-P1). Without these rules every hooked turn is captured twice, and each
+ * watcher capture has the upload worker re-read the whole rollout for the timeline:
+ *   * a session whose state says the last checkpoint read the file to its current size
+ *     (`capturedSize`) is only observed — a re-run would find nothing new;
+ *   * while a hook stamped the session's heartbeat marker inside `hookWindowMs` (the heartbeat
+ *     interval), the watcher still captures tokens but leaves the timeline to the hooks' next
+ *     heartbeat or Stop, and records that it did (`timelineOwed`);
+ *   * an owed timeline with no hook stamp after it is captured once the marker goes stale, even
+ *     with the file unchanged: Codex killed mid-turn sends no Stop, and nothing else would send it.
  */
 export function planPass(input = {}) {
   const tops = input.tops instanceof Map ? input.tops : new Map();
@@ -519,6 +555,9 @@ export function planPass(input = {}) {
   const activeWindowMs = orDefault(input.activeWindowMs, ACTIVE_WINDOW_MS);
   const maxSessions = orDefault(input.maxSessions, MAX_SESSIONS_PER_PASS);
   const isEstablished = orDefault(input.isEstablished, () => false);
+  const capturedSize = orDefault(input.capturedSize, () => null);
+  const hookStampedAt = orDefault(input.hookStampedAt, () => null);
+  const hookWindowMs = orDefault(input.hookWindowMs, HEARTBEAT_INTERVAL_MS);
 
   // A changed CHILD schedules its ROOT even though the parent's own file did not move (R2). The
   // child's observation rides along with the root's checkpoint, so it is carried here.
@@ -536,6 +575,7 @@ export function planPass(input = {}) {
   const candidates = [];
   const fresh = [];
   const quiet = [];
+  const captured = [];
   let cooling = 0;
 
   for (const entry of tops.values()) {
@@ -548,13 +588,31 @@ export function planPass(input = {}) {
       continue;
     }
     const childMoved = movedChildren.has(entry.sessionId);
-    if (!changedSince(prior, entry) && !childMoved) continue;
+    const changed = childMoved || changedSince(prior, entry);
+    const owedBefore = !!prior && prior.timelineOwed;
+    if (!changed && !owedBefore) continue;
+    // Only sessions that moved or owe a timeline get here, so an idle pass stats no marker. A marker
+    // from the future (clock skew) proves nothing about the hooks, so it reads as no marker.
+    const stampedRaw = hookStampedAt(entry.sessionId);
+    const stampedAt = stampedRaw !== null && stampedRaw <= nowMs ? stampedRaw : null;
+    const hookActive = stampedAt !== null && nowMs - stampedAt < hookWindowMs;
+    // A hook stamp after the capture that left the timeline means a hook took the debt over.
+    const owed = owedBefore && !(stampedAt !== null && stampedAt > orDefault(prior.at, 0));
+    const timelineDue = owed && !hookActive;
+    if (!changed && !timelineDue) {
+      if (!owed) captured.push({ entry, timelineOwed: false }); // the debt cleared: forget it
+      continue;
+    }
+    if (changed && !childMoved && !timelineDue && capturedSize(entry.sessionId) === entry.size) {
+      captured.push({ entry, timelineOwed: owed });
+      continue;
+    }
     // The cooldown, and the ONLY rate limit on a changed session. It is measured from the last
     // SUCCESS, so a continuously growing rollout is processed once per window rather than starved
     // by a quiet-age threshold R2 forbids.
     const lastAt = prior && typeof prior.at === 'number' ? prior.at : null;
     if (lastAt !== null && nowMs - lastAt < cooldownMs) { cooling += 1; continue; }
-    candidates.push({ entry, childMoved, lastAt: lastAt === null ? 0 : lastAt });
+    candidates.push({ entry: { ...entry, timeline: !hookActive }, childMoved, lastAt: lastAt === null ? 0 : lastAt });
   }
 
   // Oldest observation first: fairness, so a machine with more due sessions than one pass can take
@@ -580,7 +638,7 @@ export function planPass(input = {}) {
     due.push({ sessionId: rootId, transcriptPath: null, cwd: null, mtimeMs: null, size: null, synthetic: true });
   }
 
-  return { due, fresh, quiet, cooling, childrenBySession, deferred: candidates.length - due.length };
+  return { due, fresh, quiet, cooling, childrenBySession, captured, deferred: candidates.length - due.length };
 }
 
 // ── Durable success ─────────────────────────────────────────────────────────────────────────
@@ -790,6 +848,7 @@ export async function runWatchPass(deps = {}, options = {}) {
   result.nextIndex = scan.nextIndex;
   if (shouldStop()) { if (dirty) saveObservations(record); result.reason = 'stopped'; return result; }
 
+  const probe = establishedProbe(deps);
   const plan = planPass({
     tops: scan.tops,
     children: scan.children,
@@ -798,9 +857,16 @@ export async function runWatchPass(deps = {}, options = {}) {
     cooldownMs: options.cooldownMs,
     activeWindowMs: options.activeWindowMs,
     maxSessions: options.maxSessions,
-    isEstablished: establishedProbe(deps),
+    isEstablished: probe.isEstablished,
+    capturedSize: probe.capturedSize,
+    hookStampedAt: orDefault(deps.heartbeatStampedAt, heartbeatStampedAt),
   });
   result.cooling = plan.cooling;
+  // Already read in full by another checkpoint (CX-P1): observed as if this pass had succeeded.
+  for (const { entry, timelineOwed } of plan.captured) {
+    recordObservation(record, entry.sessionId, { mtimeMs: entry.mtimeMs, size: entry.size }, nowFn(), timelineOwed);
+    dirty = true;
+  }
 
   // Discovery is credential-free, and so is Path A: its checkpoints are local-only, and the accounts
   // they queue for come from the index. The full env guard and `linkedSessions` (a keyring read per
@@ -876,6 +942,8 @@ export async function runWatchPass(deps = {}, options = {}) {
     const observed = entry && typeof entry.mtimeMs === 'number' && isFinite(entry.mtimeMs)
       ? { mtimeMs: entry.mtimeMs, size: entry.size }
       : null;
+    // False only while a hook is capturing this session: its heartbeat or Stop owes the timeline.
+    const timeline = !entry || entry.timeline !== false;
     let outcome = null;
     try {
       outcome = await runCheckpoint(
@@ -892,7 +960,7 @@ export async function runWatchPass(deps = {}, options = {}) {
           // Saves to disk only; the upload worker sends (see ONE DRAINER in the header).
           localOnly: true,
           // Stands in for a Stop hook that may never run, so the worker owes the session timeline too.
-          emitTimeline: true,
+          emitTimeline: timeline,
           budgetMs: orDefault(options.budgetMs, CHECKPOINT_BUDGET_MS),
           ...orDefault(extra, {}),
         },
@@ -907,7 +975,7 @@ export async function runWatchPass(deps = {}, options = {}) {
     if (!checkpointSucceeded(outcome)) return false;
     result.succeeded += 1;
     // The observation taken BEFORE the run, never a fresh stat after it (see the header).
-    if (observed) { recordObservation(record, sessionId, observed, nowFn()); dirty = true; }
+    if (observed) { recordObservation(record, sessionId, observed, nowFn(), !timeline); dirty = true; }
     const kids = plan.childrenBySession.get(sessionId);
     if (kids) {
       for (const child of kids) {

@@ -666,7 +666,9 @@ not inherit `BEEZI_API_URL` when the server did — which is why every link answ
 
 The rollout watcher covers analytics events that cannot depend on a lifecycle hook, including a
 usage-limit failure for which Codex does not fire `Stop`. The MCP server periodically reads the
-rollouts Codex has already written and checkpoints what is new. It is on by default;
+rollouts Codex has already written and checkpoints what is new. When the hooks are capturing a
+session, it skips what they have already read, and leaves that session's timeline to them for up
+to 15 minutes (the heartbeat interval) before sending it itself. It is on by default;
 `BEEZI_CODEX_WATCHER=0` (or another explicit false value above) disables it and loads none of the
 watcher's code at all — the gate sits before the import.
 
