@@ -706,7 +706,8 @@ node scripts/migrate-env.mjs --rollback   # undo a completed migration
 
 ## Tests
 
-Zero runtime dependencies. Run the suite from this directory:
+Zero runtime dependencies. `test/` and `tools/` live in the source repository only; the published
+plugin leaves them out. Run the suite from this directory:
 
 ```bash
 npm test

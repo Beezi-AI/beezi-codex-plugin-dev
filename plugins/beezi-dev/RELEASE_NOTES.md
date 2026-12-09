@@ -1,5 +1,10 @@
 # Beezi plugin release notes
 
+## 0.28.8 (2026-12-09) — A smaller install
+
+### Improved
+- **Less than half the download** — the plugin no longer ships its developer test suite and tools, so the installed copy drops from about 6 MB to about 2.5 MB. Nothing the plugin does changes.
+
 ## 0.28.7 (2026-11-26) — "De-identified data" wording
 
 ### Improved
