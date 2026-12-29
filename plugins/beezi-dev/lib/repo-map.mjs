@@ -93,6 +93,23 @@ export function upsertRoot(map, root, origin, nowIso = new Date().toISOString())
   return map;
 }
 
+// upsertRoot only when the root is new or its origin differs, so an unchanged map is never rewritten
+// (detectedAt included). True when the map changed.
+export function upsertRootIfChanged(map, root, origin) {
+  const nr = normPath(root);
+  if (!nr) return false;
+  const entry = map.roots == null ? null : map.roots[nr];
+  if (entry != null && entry.origin === orDefault(origin, null)) return false;
+  upsertRoot(map, nr, origin);
+  return true;
+}
+
+// The case-folded, normalized lookup key of a root: two spellings of one checkout compare equal.
+export function rootKey(p) {
+  const nr = normPath(p);
+  return nr === null ? null : fold(nr);
+}
+
 // The stored origin for a known root (or null). Rescues resolution when the git binary is blocked
 // (e.g. dubious-ownership) but the root was mapped earlier.
 export function knownOrigin(root, map) {

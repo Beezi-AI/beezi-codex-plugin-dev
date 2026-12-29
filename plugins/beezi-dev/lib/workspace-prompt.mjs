@@ -303,3 +303,79 @@ export async function buildHistoryOffer(input, deps = {}, { checks = null, skipK
   const keys = (await withUsableLogin(ready, deps)).map((row) => row.key);
   return keys.length === 0 ? null : { context: historyOfferText(keys, pluginRoot(deps)), keys };
 }
+
+// request_user_input caps labels at 5 words, so the reference's "Log in, upload missed sessions" is shortened.
+// Three options: "Other" (forced by the tool), no answer or a dismissed question is "remind me next session".
+const RELOGIN_OPTIONS = [
+  { label: 'Log in now', description: 'Opens the browser to sign in again. Then your request continues.' },
+  { label: 'Log in, upload missed', description: 'Sign in, then upload the sessions Beezi missed. Then your request continues.' },
+  { label: "Skip, don't remind me", description: 'No more reminders about this sign-in. If it breaks again later, Beezi asks again.' },
+];
+// "don't remind me", not "skip": a bare "skip" also reads as "not now", and only this answer is saved.
+const RELOGIN_REPLY = ' Reply log in now, log in and upload missed, or don\'t remind me.';
+// Only the tool asks first; the plain-sentence fallback comes after the user's request, as in promptText.
+const RELOGIN_FIRST = "before anything else, before the user's request,";
+
+function reloginQuestion(c) {
+  return `Beezi sign-in for ${c.email} stopped working ${c.days} days ago, so these sessions are not reaching Beezi analytics. To fix it, sign in as ${c.email}. What should happen?`;
+}
+
+// "questions 1–3" / "question 4".
+function questionSpan(first, last) {
+  return first === last ? `question ${first}` : `questions ${first}–${last}`;
+}
+
+// The request_user_input half: one call of up to TOOL_MAX_QUESTIONS, else one call per message.
+function reloginAsking(candidates) {
+  const options = optionList(RELOGIN_OPTIONS);
+  const id = (c) => `beezi_relogin_${c.key}`;
+  if (candidates.length === 1) {
+    return `use it ${RELOGIN_FIRST} to ask one question, id "${id(candidates[0])}", header "${TOOL_HEADER}": "${reloginQuestion(candidates[0])}" with the options ${options}.`;
+  }
+  const one = candidates.length <= TOOL_MAX_QUESTIONS;
+  const listed = candidates.map((c, i) => `question ${i + 1}, id "${id(c)}": "${reloginQuestion(c)}"`).join('; ');
+  const asked = `use it ${RELOGIN_FIRST} to ask ${candidates.length} questions${one ? ' in one call' : ''}, each with header "${TOOL_HEADER}" and the options ${options}: ${listed}.`;
+  if (one) return asked;
+  const calls = [];
+  for (let first = 1; first <= candidates.length; first += TOOL_MAX_QUESTIONS) {
+    calls.push(`call ${calls.length + 1} asks ${questionSpan(first, Math.min(first + TOOL_MAX_QUESTIONS - 1, candidates.length))}`);
+  }
+  return `${asked} Make one request_user_input call per message, waiting for each answer before the next: ${calls.join(', ')}.`;
+}
+
+// SessionStart: asks to sign in again for each account whose sign-in has been broken for 48h or more, on
+// startup, clear or no source; null otherwise. Reads files only (lib/relogin-reminder.mjs); any error is null.
+export async function buildReloginPrompt(input, deps = {}) {
+  try {
+    if (input == null || (input.source != null && ASK_SOURCES.indexOf(input.source) === -1)) return null;
+    const accounts = await import('./accounts.mjs');
+    const { reloginCandidates } = await import('./relogin-reminder.mjs');
+    const listAccounts = deps.listAccounts == null ? accounts.listAccounts : deps.listAccounts;
+    // The index as written: the async getDefaultKey can run the one-time conversion.
+    const getDefaultKey = deps.getDefaultKey == null ? accounts.getDefaultKeySync : deps.getDefaultKey;
+    const now = deps.now == null ? Date.now() : deps.now();
+    const candidates = reloginCandidates({ rows: await listAccounts(deps), defaultKey: await getDefaultKey(deps), now });
+    if (candidates.length === 0) return null;
+    const root = pluginRoot(deps);
+    const one = candidates.length === 1;
+    const sentences = candidates.map((c) => `"${reloginQuestion(c)}${RELOGIN_REPLY}"`).join(' ');
+    return [
+      'Beezi: a sign-in on this machine stopped working, so its sessions are not reaching Beezi analytics.',
+      'Skip this entirely in a non-interactive run where no user can answer, and run nothing.',
+      `If a request_user_input tool is available this turn, ${reloginAsking(candidates)} Use these labels exactly and mark none as recommended.`,
+      `Otherwise, do the user's request first and end your reply with ${one ? 'this one plain sentence' : 'these plain sentences, one per account'}, with no numbered list or bullet menu: ${sentences}`,
+      'An "Other" answer, no answer or a dismissed question means: ask again next session. Run nothing and say nothing about it.',
+      // Only an explicit "don't remind me" is saved: an unclear plain reply must never become durable state.
+      'Handle the answers one question at a time, in order. A plain-sentence reply counts as an option only when it clearly names one, and only a reply that names "don\'t remind me" runs the skip command; anything unclear counts as no answer.'
+        + (one ? '' : ' With several accounts, a plain-sentence reply that names no account applies to no account: ask the user which account it means.'),
+      candidates.map((c, i) => `Question ${i + 1} is about ${c.email}; its skip command is \`node "${root}/scripts/relogin.mjs" skip --account ${c.key}\`.`).join(' '),
+      `"Log in now": read "${root}/skills/login/SKILL.md" and follow it to the end.`,
+      `"Log in, upload missed": log in the same way; only if it reaches its finish step (\`next=done account=<key>\`), read "${root}/skills/sync/SKILL.md" and follow it with \`--account <key>\`, where <key> is the account that line names.`,
+      '"Skip, don\'t remind me": run EXACTLY that question\'s skip command, with escalated permissions from the start (it writes Beezi\'s settings under the user\'s home, outside the workspace, so the sandbox cannot run it), and show nothing from it.',
+      'If a login or sync stops or fails, show what that skill says to show and run nothing more for that question.',
+      'Then continue with the user\'s request.',
+    ].join(' ');
+  } catch {
+    return null;
+  }
+}

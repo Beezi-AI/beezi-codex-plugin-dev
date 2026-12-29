@@ -52,19 +52,76 @@ export function readAuthState(account) {
   }
 }
 
-// Written only on a transition, so a steady state costs one read per call and no write.
-export function recordLastAuthState(account, authState, reason) {
-  const state = readAuthState(account);
-  if (state.lastState === authState && state.lastReason === reason) return false;
+// Linking creates the account directory and logout removes it; a racing hook must not revive it.
+function writeAuthState(account, value) {
   try {
     const file = authStateFile(account);
-    // Linking creates the account directory and logout removes it; a racing hook must not revive it.
     if (!fs.existsSync(path.dirname(file))) return false;
-    writeJsonSecure(file, { ...state, lastState: authState, lastReason: reason, at: Date.now() });
+    writeJsonSecure(file, value);
     return true;
   } catch {
     return false; // a store we cannot write is never worth failing a hook over
   }
+}
+
+// The re-login reminder's clock, `broken: { since, by }` (epoch ms; 'reauth' when the grant was
+// refused, 'link' when the portal refused the link after a renewal). `at` cannot serve: it moves on
+// every state or reason change. The source decides what ends it: `ready` ends only a 'reauth' stamp,
+// since a good local token says nothing about the link; a valid whoami, a re-login or a logout ends
+// either. Every other state keeps it, so a network blip neither restarts nor ends the clock.
+function validBroken(broken) {
+  return broken != null && typeof broken === 'object' && typeof broken.since === 'number'
+    && (broken.by === 'reauth' || broken.by === 'link');
+}
+
+// A reauth_required record's `at` is when the grant was refused; without one the break starts now.
+function reauthSince(state, now) {
+  return state.lastState === AUTH_STATES.REAUTH_REQUIRED && typeof state.at === 'number' ? state.at : now;
+}
+
+// Written on a transition, and when the `broken` stamp changes (once per break), so a steady state
+// costs one read per call and no write. A reauth_required record with no stamp, from before the stamp
+// existed, is stamped from its reject time even when the state is unchanged, and before it moves on.
+export function recordLastAuthState(account, authState, reason) {
+  const state = readAuthState(account);
+  const next = { ...state };
+  const reauth = authState === AUTH_STATES.REAUTH_REQUIRED || state.lastState === AUTH_STATES.REAUTH_REQUIRED;
+  if (reauth && !validBroken(state.broken)) next.broken = { since: reauthSince(state, Date.now()), by: 'reauth' };
+  if (authState === AUTH_STATES.READY && validBroken(next.broken) && next.broken.by === 'reauth') delete next.broken;
+  const changed = state.lastState !== authState || state.lastReason !== reason;
+  if (changed) Object.assign(next, { lastState: authState, lastReason: reason, at: Date.now() });
+  if (!changed && next.broken === state.broken) return false;
+  return writeAuthState(account, next) && changed;
+}
+
+// Since when this account's sign-in has been broken, or null. A future stamp (clock skew) is not trusted.
+export function readBrokenSince(account, now) {
+  const broken = readAuthState(account).broken;
+  return validBroken(broken) && broken.since <= now ? broken.since : null;
+}
+
+// The portal refused the link even after a renewal (a 401). An earlier stamp of either kind is kept.
+export function markLinkRejected(account, now) {
+  const state = readAuthState(account);
+  if (validBroken(state.broken)) return false;
+  return writeAuthState(account, { ...state, broken: { since: now, by: 'link' } });
+}
+
+// The link was proved good (a valid whoami, a re-login): ends a stamp of either kind; no stamp, no write.
+export function clearLinkRejected(account) {
+  const state = readAuthState(account);
+  if (state.broken === undefined) return false;
+  const next = { ...state };
+  delete next.broken;
+  return writeAuthState(account, next);
+}
+
+// A revoked row is never authenticated again, so nothing else stamps one revoked before the stamp
+// existed: from its saved reject time, else now. Once; an existing stamp is kept.
+export function stampRevoked(account, now) {
+  const state = readAuthState(account);
+  if (validBroken(state.broken)) return false;
+  return writeAuthState(account, { ...state, broken: { since: reauthSince(state, now), by: 'reauth' } });
 }
 
 export function wasLastStateReady(account) {

@@ -338,8 +338,8 @@ function fileBackend(file) {
 // so the keyed chain and the legacy chain share every backend implementation.
 //
 // Built fresh per call and closed over nothing module-level: linkedSessions() reads N accounts
-// concurrently, and a memoized chain or a cached blob here would let one account's read answer
-// another's.
+// concurrently, and a memoized chain or a blob cached here would let one account's read answer
+// another's. The committed-blob cache below is keyed per subject's control file for that reason.
 function chainFor(deps, account, file) {
   const run = deps.run || defaultRun;
   const platform = deps.platform || process.platform;
@@ -442,6 +442,23 @@ function readControl(key) {
   return value;
 }
 
+// The last committed blob each subject's store returned, so an unchanged credential costs one store
+// read per process (CX-P5, CX-P6). Keyed by the ABSOLUTE control-file path, which is per data root
+// and per account, so one account's entry can never answer another's read (see chainFor). An entry
+// is { revision, backend, raw } and answers only while the control record still names that same
+// revision and backend: every write, renewal and logout writes a fresh revision there.
+//
+// Accepted trade-offs: an entry deleted by hand from the OS store, a control file restored from
+// backup to an older revision, or another process's write that reached the store but never
+// committed its record, is served from a warm process until the credential changes or the next
+// refresh, which reads fresh (getCredentials options.fresh, from lib/token.mjs).
+const committedCache = new Map();
+
+/** Forget every cached credential. For tests, and for nothing else. */
+export function resetCredentialCache() {
+  committedCache.clear();
+}
+
 export function credentialRevision(creds) {
   return creds && creds[REVISION] || null;
 }
@@ -461,19 +478,56 @@ function readCommittedCredential(backend, deps) {
   return raw;
 }
 
-export async function getCredentials(key, deps = {}) {
+// The committed blob for a subject whose control record names a backend, as the raw string, from
+// the cache when the record is unchanged. Only a blob whose beezi_revision matches the record is
+// cached; a failed read throws with the caller's own messages and leaves nothing behind. The
+// pre-0.13 subject is never cached: deleteLegacyCredential removes it without a new revision.
+// `fresh` skips the hit, so a store that moved ahead of its record throws instead of being masked.
+function readCommittedRaw(subject, control, deps, messages, fresh) {
+  const cacheKey = controlFile(subject);
+  const cacheable = subject !== LEGACY_SUBJECT;
+  const hit = committedCache.get(cacheKey);
+  if (!fresh && cacheable && hit && hit.revision === control.revision && hit.backend === control.backend) return hit.raw;
+  committedCache.delete(cacheKey);
+  const backend = backends(subject, deps).find(b => b.name === control.backend);
+  if (!backend) throw unavailable('Committed credential backend unavailable');
+  const raw = readCommittedCredential(backend, deps);
+  if (!raw) throw storeUnreadable(messages.unreadable);
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { throw unavailable(messages.invalid); }
+  if (!parsed || parsed.beezi_revision !== control.revision) throw unavailable(messages.mismatch);
+  if (cacheable) committedCache.set(cacheKey, { revision: control.revision, backend: control.backend, raw });
+  return raw;
+}
+
+// A tombstone is the authoritative logout; whatever was cached for the subject goes with it.
+function isTombstone(subject, control) {
+  if (control.backend !== null) return false;
+  committedCache.delete(controlFile(subject));
+  return true;
+}
+
+const GET_MESSAGES = {
+  unreadable: 'Committed credentials temporarily unavailable',
+  invalid: 'Committed credentials temporarily unavailable',
+  mismatch: 'Committed credentials temporarily unavailable',
+};
+const RAW_MESSAGES = {
+  unreadable: 'Committed credentials could not be read; check access to the credential store and try again later',
+  invalid: 'Invalid committed credentials',
+  mismatch: 'Credential revision mismatch',
+};
+
+// options.fresh: read the store even on a warm entry. The refresh path's re-read under its lock
+// passes it, because sending a refresh token the store no longer holds burns the grant.
+export async function getCredentials(key, deps = {}, options = {}) {
   environment.assertAccountKey(key);
   const control = readControl(key);
   if (control) {
-    if (control.beezi_env !== BEEZI_ENV || control.backend === null) return null;
-    const backend = backends(key, deps).find(b => b.name === control.backend);
-    if (!backend) throw unavailable('Committed credential backend unavailable');
-    const raw = readCommittedCredential(backend, deps);
-    if (!raw) throw storeUnreadable('Committed credentials temporarily unavailable');
-    const creds = parseCredentials(raw);
-    if (!creds || creds.beezi_revision !== control.revision) {
-      throw unavailable('Committed credentials temporarily unavailable');
-    }
+    if (control.beezi_env !== BEEZI_ENV || isTombstone(key, control)) return null;
+    // Parsed afresh on every call, hit or not: callers spread and mutate what they get.
+    const creds = parseCredentials(readCommittedRaw(key, control, deps, GET_MESSAGES, options.fresh === true));
+    if (!creds) throw unavailable('Committed credentials temporarily unavailable');
     delete creds.beezi_revision;
     Object.defineProperty(creds, REVISION, { value: control.revision });
     return creds;
@@ -484,7 +538,15 @@ export async function getCredentials(key, deps = {}) {
 
 // The one read-modify-write wrapper for the credential store: rank-4 `credential` lock, an
 // optimistic revision check, and a fresh revision handed to the mutation.
+//
+// Every mutation drops the subject's cached blob, succeeded or not: a write that reached the store
+// but never committed its record would otherwise leave the old blob answering for a store that no
+// longer holds it. A write does not prime the cache either; the next read is a real one.
 function mutateCredentials(key, options, fn) {
+  try { return mutateCredentialsUncached(key, options, fn); } finally { committedCache.delete(controlFile(key)); }
+}
+
+function mutateCredentialsUncached(key, options, fn) {
   const result = withLock({ ...sharedLock('credentials'), kind: 'credential' }, { migrationPermit: options.migrationPermit }, lock => {
     const control = readControl(key);
     if ('expectedRevision' in options && options.expectedRevision !== (control && control.revision || null)) {
@@ -580,17 +642,7 @@ export async function deleteLegacyCredential(deps = {}) {
 export function readRawCredential(subject, deps = {}) {
   assertSubject(subject);
   const control = readControl(subject);
-  if (control) {
-    if (control.backend === null) return null;
-    const backend = backends(subject, deps).find(b => b.name === control.backend);
-    if (!backend) throw unavailable('Committed credential backend unavailable');
-    const raw = readCommittedCredential(backend, deps);
-    if (!raw) throw storeUnreadable('Committed credentials could not be read; check access to the credential store and try again later');
-    let parsed;
-    try { parsed = JSON.parse(raw); } catch { throw unavailable('Invalid committed credentials'); }
-    if (!parsed || parsed.beezi_revision !== control.revision) throw unavailable('Credential revision mismatch');
-    return raw;
-  }
+  if (control) return isTombstone(subject, control) ? null : readCommittedRaw(subject, control, deps, RAW_MESSAGES);
   return readThrough(backends(subject, deps));
 }
 

@@ -10,13 +10,15 @@ import { listRecipients, SESSION_LOCK_LEASE_MS } from './checkpoint.mjs';
 import { markUploadDue as _markUploadDue } from './upload-due.mjs';
 import { readUploadStatus, writeUploadStatus } from './upload-worker.mjs';
 import { readSessionStartCache, writeSessionStartCache } from './session-start-upload.mjs';
-import { readAuthState } from './telemetry-auth.mjs';
+import { readAuthState, markLinkRejected, clearLinkRejected } from './telemetry-auth.mjs';
 import { git as _git, resolveOriginRemote } from './git.mjs';
 import { resolveRepoRoot } from './repo-timeline.mjs';
 import {
   loadRepoMap,
   saveRepoMap,
-  upsertRoot,
+  upsertRootIfChanged,
+  rootKey,
+  normPath,
   pruneRepoMap,
   originFromGitConfig,
 } from './repo-map.mjs';
@@ -81,24 +83,39 @@ export function initSessionState(sessionId, { cwd = null, transcriptPath = null 
     : { written: false, skipped: true, reason: run.reason };
 }
 
+// How long discoverRepos may spend on child repos not yet in the map, so a first start in a folder of
+// many repos stays well inside the hook timeout (HOOK_TIMEOUT_SEC).
+export const DISCOVER_BUDGET_MS = 1500;
+
 // Pre-warm the persisted repo-map at session start so the checkpoint hot path resolves most dirs
 // without shelling git. Resolves the launch cwd's root+origin; when the launch cwd is itself a
 // non-repo parent (e.g. a multi-repo workspace folder), shallow-scans its immediate children (one
-// level) for a .git and maps each child repo. Best-effort; never throws. Returns the (possibly
-// mutated) map plus a dirty flag.
+// level) for a .git. A child already in the map is skipped without git; a new one is resolved through
+// git until DISCOVER_BUDGET_MS has passed, and the rest are mapped on a later start. Best-effort; never
+// throws. Returns the (possibly mutated) map plus a dirty flag, true only when an entry changed.
 export function discoverRepos(cwd, gitImpl, map, deps = {}) {
   const fsImpl = orDefault(deps.fs, fs);
+  const now = orDefault(deps.now, Date.now);
+  const start = now();
   let dirty = false;
   if (!cwd) return { map, dirty };
   const cache = new Map();
   const recordRoot = (root) => {
     if (!root) return;
-    // Lazy fallback preserved: originFromGitConfig reads the repo's config file and must only
-    // run when the remote lookup came back empty.
-    let origin = resolveOriginRemote(gitImpl, root);
-    if (origin === undefined || origin === null) origin = originFromGitConfig(root);
-    upsertRoot(map, root, origin);
-    dirty = true;
+    const configured = originFromGitConfig(root);
+    const origin = orDefault(resolveOriginRemote(gitImpl, root), configured);
+    if (upsertRootIfChanged(map, root, origin)) dirty = true;
+    // git can answer with another address than the config names (insteadOf); kept so isKnown does not ask again.
+    const entry = map.roots[normPath(root)];
+    if (configured !== null && configured !== origin && entry.configOrigin !== configured) {
+      entry.configOrigin = configured;
+      dirty = true;
+    }
+    // git found an origin this config read does not see (an include, a linked worktree): null records that.
+    if (configured === null && origin !== null && entry.configOrigin !== null) {
+      entry.configOrigin = null;
+      dirty = true;
+    }
   };
 
   const launchRoot = resolveRepoRoot(gitImpl, cwd, cache, map);
@@ -107,12 +124,29 @@ export function discoverRepos(cwd, gitImpl, map, deps = {}) {
   } else {
     let entries;
     try { entries = fsImpl.readdirSync(cwd, { withFileTypes: true }); } catch { entries = []; }
+    // Exact roots only: a child nested in (or linked into) a mapped repo is still a repo of its own.
+    const roots = orDefault(map.roots, {});
+    const known = new Map(Object.keys(roots).map((root) => [rootKey(root), orDefault(roots[root], {})]));
+    // Known, unless its config now names another origin than the stored one, or no longer names any.
+    const isKnown = (dir, configured) => {
+      const stored = known.get(rootKey(dir));
+      if (stored === undefined) return false;
+      if (configured === null) return orDefault(stored.origin, null) === null || stored.configOrigin === null;
+      return configured === stored.origin || configured === stored.configOrigin;
+    };
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const child = path.join(cwd, entry.name);
       try {
         if (!fsImpl.existsSync(path.join(child, '.git'))) continue;
       } catch { continue; }
+      if (now() - start >= DISCOVER_BUDGET_MS) break;
+      const configured = originFromGitConfig(child);
+      if (isKnown(child, configured)) continue;
+      // git stores the real path; a link or a Windows 8.3 short name spells the same child differently.
+      let real = null;
+      try { real = fsImpl.realpathSync.native(child); } catch { /* unreadable: resolve it through git below */ }
+      if (real !== null && isKnown(real, configured)) continue;
       recordRoot(orDefault(resolveRepoRoot(gitImpl, child, cache, map), child));
     }
   }
@@ -681,10 +715,14 @@ async function checkAccount(session, fetchImpl, deps, now) {
       if (refreshed) who = await probeToken(session.key, { ...current, token: refreshed }, fetchImpl, deps);
       if (!refreshed || isRejected(who)) verdict = 'rejected';
       else current = { ...current, token: refreshed };
+      // The re-login reminder's clock: only a 401 on a renewed token is a link a new sign-in fixes.
+      if (refreshed && isRejected(who) && who.status === 401) markLinkRejected(session.key, now());
     }
   }
   // An unreachable whoami (null) still reads as fine, and keeps the identity the last valid one named.
   const valid = (who || {}).valid === true;
+  // A verdict that the link works ends the reminder's clock; an unreachable whoami says nothing.
+  if (valid) clearLinkRejected(session.key);
   writeSessionStartCache(session.key, {
     checkedAt: now(),
     verdict,

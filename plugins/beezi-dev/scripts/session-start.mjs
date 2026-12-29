@@ -5,7 +5,7 @@ import { checkEnvironmentLocal, verdictProceeds, noticeFor } from '../lib/env-gu
 import { maybeSpawnUploadWorker } from '../lib/upload-trigger.mjs';
 import { markUploadDue } from '../lib/upload-due.mjs';
 import { listAccountsSync } from '../lib/accounts.mjs';
-import { markPendingWorkspace, buildWorkspacePrompt, buildJoinedPrompt, buildHistoryNotice, buildHistoryOffer, usableRows } from '../lib/workspace-prompt.mjs';
+import { markPendingWorkspace, buildWorkspacePrompt, buildJoinedPrompt, buildHistoryNotice, buildHistoryOffer, usableRows, buildReloginPrompt } from '../lib/workspace-prompt.mjs';
 import { maybeStartPendingHistory, startOfferScans, offerChecksByRow, scanRows } from '../lib/history-trigger.mjs';
 
 const input = readHookInput();
@@ -107,8 +107,11 @@ async function main() {
   }
   // Re-binds with the workspaces the index holds (the upload worker's whoami refreshes them); asks only on startup or clear.
   // A refused re-bind asks from the first bind's answer rather than dropping the question.
+  let reloginPrompt = null;
   let joined = null;
   let workspacePrompt = null;
+  // Files only (the index, each account's auth-state.json): no credential read, no request.
+  try { reloginPrompt = await buildReloginPrompt(input, deps); } catch { /* best-effort */ }
   try { joined = await buildJoinedPrompt(input, deps); } catch { /* best-effort */ }
   const joinedPrompt = joined == null ? null : joined.context;
   const joinedKeys = joined == null ? [] : joined.keys;
@@ -134,9 +137,10 @@ async function main() {
       await startOfferScans(scanRows(rows, offered), deps, { checks });
     }
   }
-  // The joined re-pick comes first, so the current-folder question sees its answers; the history offer runs last.
+  // The re-login reminder comes first: a broken sign-in makes the other questions moot until it is fixed. Then
+  // the joined re-pick, so the current-folder question sees its answers; the history offer runs last.
   const offerContext = historyOffer == null ? null : historyOffer.context;
-  const additionalContext = [joinedPrompt, workspacePrompt, offerContext].filter(Boolean).join('\n\n') || null;
+  const additionalContext = [reloginPrompt, joinedPrompt, workspacePrompt, offerContext].filter(Boolean).join('\n\n') || null;
   if (failure != null) {
     write({ systemMessage: notice, additionalContext });
     startUploadWorker();

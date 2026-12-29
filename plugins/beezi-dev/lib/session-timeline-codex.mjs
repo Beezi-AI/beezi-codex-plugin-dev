@@ -73,7 +73,7 @@ function tsOf(rec) {
 // on `response_item/message` and 0 on `event_msg/user_message`), and that prose is not an
 // interrupt. The same distinction is already drawn for session naming by `isSafeSessionName` in
 // lib/session-name-codex.mjs, whose `/^</` rule rejects the same prose.
-function isInterrupt(rec) {
+export function isInterrupt(rec) {
   return (rec || {}).type === 'event_msg' && (rec.payload || {}).type === 'turn_aborted';
 }
 
@@ -93,7 +93,7 @@ function isPlanMode(mode) {
 // first, so plain last-write-wins gives the final say to the richer source without a precedence
 // rule. Both are needed: 1 545 turn_context records carry a mode with no turn_id at all, so on
 // those builds the carry-forward variable is the only mechanism.
-function collaborationModeOf(rec) {
+export function collaborationModeOf(rec) {
   const p = (rec || {}).payload;
   if (!p) return null;
   if (rec.type === 'turn_context') {
@@ -233,7 +233,7 @@ function execCallsUpdatePlan(source) {
 // `update_plan` (either surface) only counts inside plan mode: in default mode it is a todo list,
 // not a plan — 17 of the 20 local rollouts calling it never entered plan mode, and the portal marks
 // a session `planned` on any plan event. `Plan` items are finished documents and stay unconditional.
-function planMarkersOf(rec, mode) {
+export function planMarkersOf(rec, mode) {
   const p = (rec || {}).payload;
   if (!p) return null;
   if (rec.type === 'event_msg' && p.type === 'item_completed') {
@@ -347,21 +347,21 @@ function anyTokenStartsWith(tokens, hints) {
   return false;
 }
 
-function isPlanningSkill(skillId) {
+export function isPlanningSkill(skillId) {
   const tokens = leafTokens(skillId);
   if (tokens.length === 0) return false;
   if (anyTokenStartsWith(tokens, PLAN_SKILL_EXCLUSIONS)) return false;
   return anyTokenStartsWith(tokens, PLAN_SKILL_HINTS);
 }
 
-function isExcludedPlanSkill(skillId) {
+export function isExcludedPlanSkill(skillId) {
   return anyTokenStartsWith(leafTokens(skillId), PLAN_SKILL_EXCLUSIONS);
 }
 
 // '.md' with a keyword in the BASENAME, or directly inside a folder named exactly plan(s)/spec(s)/
 // design(s). Exact folder names only: execution dirs hold progress artifacts, and a substring match
 // would keep the cycle open forever.
-function isPlanDocPath(filePath) {
+export function isPlanDocPath(filePath) {
   if (typeof filePath !== 'string' || filePath === '') return false;
   const p = normPath(filePath);
   const base = path.posix.basename(p).toLowerCase();
@@ -375,7 +375,7 @@ function isPlanDocPath(filePath) {
 
 // Every skill this record used. A read chained to other work still counts: that is how an automatic
 // Codex skill run looks (discovery plus several SKILL.md reads in one command).
-function skillsUsedBy(rec) {
+export function skillsUsedBy(rec) {
   const injected = skillInjectionOf(rec);
   if (injected) return [injected.name];
   const reads = skillReadsOfCall(rec && rec.payload);
@@ -474,8 +474,8 @@ const MAX_SUBAGENTS = 1000;
 // `ended_at` is REQUIRED by the server and omitting it rejects the entire timeline — periods and
 // plan_events included — so an agent that started but has not stopped is clamped to the session's
 // own end. That is the last moment we have evidence anything was alive, it can never overflow the
-// parent's bar, and it is self-correcting: the timeline is re-derived and re-sent at every turn end,
-// so the true end lands as soon as the agent finishes.
+// parent's bar. On the old route it corrects itself once the timeline is next rebuilt and posted;
+// on the facts route the server gets the agent's own record again when its sidecar changes.
 function buildSubagents(agents, fallbackEndMs) {
   const out = [];
   for (const [agentId, rec] of Object.entries(agents || {})) {
@@ -567,8 +567,8 @@ export function computeSessionTimeline(transcriptPath, sessionId = null, deps = 
 }
 
 // POST the session timeline to Beezi. Session-scoped (upserted by sessionId). The result is read:
-// `runLockedCheckpoint` in checkpoint.mjs destructures `{ reported }` and branches on it, so a
-// `reported: false` reason has to stay accurate.
+// lib/timeline-facts-delivery.mjs retries on anything but `reported: true`, so a `reported: false`
+// reason has to stay accurate.
 export async function postSessionTimeline(payload, session, deps = {}) {
   const fetchImpl = deps.fetchImpl || fetchCompat;
   if (!payload || !payload.sessionId || !Array.isArray(payload.periods)) {

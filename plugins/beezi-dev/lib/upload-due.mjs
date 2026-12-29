@@ -312,7 +312,7 @@ export function noteUploadDueAttempt(entry, deps = {}) {
  * Park `entry`'s marker on the accounts that still owe its timeline: every live sender confirmed it
  * and only these accounts, tokenless this run, did not (lib/upload-worker.mjs). A later run re-runs
  * the marker's checkpoint only once one of them has a token, instead of re-reading the transcript
- * and re-posting the timeline to the live senders on every run. A re-mark clears the keys (new work
+ * for live senders that already hold its timeline facts on every run. A re-mark clears the keys (new work
  * runs in full). Keeps `markedAt` and the file mtime. Not done when the marker was re-marked since
  * `entry` was listed, is gone, or `owedKeys` holds no usable key. → true when written. Never throws.
  */

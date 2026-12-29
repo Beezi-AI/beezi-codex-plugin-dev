@@ -1,7 +1,7 @@
 import os from 'os';
 import { loadRepoMap, normPath, pathHasPrefix, resolveRepoForRouting } from './repo-map.mjs';
 import { canonicalRemote } from './git.mjs';
-import { isMultiTenant, isSingleTenant, joinTenantNames, tenantsOf, resolveTargets, readSessionWorkspace, newFoldersOf, initSessionWorkspace } from './workspace.mjs';
+import { isMultiTenant, isSingleTenant, joinTenantNames, tenantsOf, resolveTargets, readSessionWorkspace, newFoldersOf, initSessionWorkspace, NEW_FOLDERS_SOURCE } from './workspace.mjs';
 import { loadLedger, isImported } from './audit-ledger.mjs';
 import { listAllRollouts } from './transcript-index-codex.mjs';
 import { isLiveTrackingAllowed } from './tracking.mjs';
@@ -164,6 +164,19 @@ export function routeForRemote(row, remote, ctx) {
   }
   if (found !== undefined && agreed) return found;
   return repoRoute(rulesOf(row), tenantsOf(row).map((t) => t.id), canon);
+}
+
+// A re-opened place matches a route by its rule key, or New folders by the route's source.
+export function inPlaces(route, places) {
+  return route != null && places.some((p) => (p.kind === NEW_FOLDERS_SOURCE
+    ? route.source === NEW_FOLDERS_SOURCE
+    : route.key != null && route.key.kind === p.kind && route.key.match === p.match));
+}
+
+// A session's folder is in a place when the place's rule would route it, by prefix, so a repo under a folder place counts.
+export function dirInPlaces(dir, places, ctx) {
+  const workspaceRules = places.filter((p) => p.kind !== NEW_FOLDERS_SOURCE).map((p) => ({ kind: p.kind, match: p.match, tenantIds: ['w'] }));
+  return typeof dir === 'string' && dir !== '' && routeForDir({ tenants: [{ id: 'w' }], workspaceRules }, dir, ctx) != null;
 }
 
 // The rule this directory follows: the repo rule for its remote, else the longest folder prefix, else (home or above, / or temp only) the outside rule; tenantIds limited to current workspaces.

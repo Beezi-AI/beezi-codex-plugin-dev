@@ -8,7 +8,6 @@ import { codexSessionsDir } from './paths.mjs';
 import { listRolloutFiles } from './transcript-codex.mjs';
 import { scanRecords } from './session-name-codex.mjs';
 import { isTimelineUserPrompt, isBookkeeping } from './timeline-waits-codex.mjs';
-import { readRolloutRecords } from './rollout-file.mjs';
 import { orDefault } from './compat.mjs';
 
 export const PLAN_HANDOFF_PREFIX = "A previous agent produced the plan below to accomplish the user's task. Implement the plan in a fresh context. Treat the plan as the source of user intent, re-read files as needed, and carry the work through implementation and verification.";
@@ -17,8 +16,6 @@ export const PLAN_MATCH_CHARS = 200;
 // (computeSessionTimeline appends the handoff wait), so importing back would form a cycle. Exported
 // so a test pins the two together.
 export const BREAK_GAP_MS = 6 * 60 * 60 * 1000;
-// The old file's mtime is its last write, approximately its task_complete time.
-const MTIME_SLACK_MS = 60 * 1000;
 // Slack on the start time a rollout's filename encodes: the name is LOCAL time, and a day covers any
 // timezone (and a clock change) without parsing one.
 const NAME_SLACK_MS = 24 * 60 * 60 * 1000;
@@ -34,7 +31,7 @@ function metaOf(records) {
 }
 
 // Text of a prompt record: legacy `user_message` or a `UserMessage` item with content blocks.
-function promptText(rec) {
+export function promptText(rec) {
   const p = rec.payload || {};
   if (p.type === 'user_message') {
     if (typeof p.message === 'string') return p.message;
@@ -69,17 +66,17 @@ function isTaskComplete(rec) {
 // a new turn, which means the plan was answered in this same session.
 // A raw user message is excluded too: Codex writes one beside every UserMessage item, so one after
 // task_complete is a prompt being answered, not bookkeeping.
-function isTailBookkeeping(rec) {
+export function isTailBookkeeping(rec) {
   const t = eventType(rec);
   return isBookkeeping(rec) && t !== 'task_complete' && t !== 'task_started' && !isRawUserMessage(rec);
 }
 
-function isRawUserMessage(rec) {
+export function isRawUserMessage(rec) {
   const p = rec.payload || {};
   return rec.type === 'response_item' && p.type === 'message' && p.role === 'user';
 }
 
-function isPlanItem(rec) {
+export function isPlanItem(rec) {
   const p = rec.payload || {};
   return rec.type === 'event_msg' && p.type === 'item_completed' && !!p.item && p.item.type === 'Plan';
 }
@@ -141,14 +138,6 @@ function readHeadDefault(file) {
   return out;
 }
 
-// Whole-file reader, plain or zstd-compressed (Codex compresses rollouts older than 7 days). A
-// rollout this Node cannot decode reads as empty, which skips the candidate.
-function readAllDefault(file) {
-  let records;
-  try { records = readRolloutRecords(file); } catch { return []; }
-  return records === null ? [] : records;
-}
-
 function mtimeDefault(file) {
   return fs.statSync(file).mtimeMs;
 }
@@ -160,7 +149,6 @@ function withDefaults(deps) {
     listRollouts: d.listRollouts ? d.listRollouts : () => listRolloutFiles(codexSessionsDir()),
     statMtimeMs: orDefault(d.statMtimeMs, mtimeDefault),
     readHead: orDefault(d.readHead, readHeadDefault),
-    readAll: orDefault(d.readAll, readAllDefault),
   };
 }
 
@@ -212,39 +200,4 @@ export function findPlanSuccessor(transcriptPath, records, deps = {}) {
   }
   if (!best) return null;
   return { transcriptPath: best.transcriptPath, sessionId: best.sessionId, firstPromptMs: best.firstPromptMs };
-}
-
-export function findPlanPredecessor(transcriptPath, records, deps = {}) {
-  const planText = handoffPlanText(records || []);
-  const newMeta = metaOf(records || []);
-  if (planText === null || !newMeta) return null;
-  const newMetaMs = ms(newMeta);
-  if (!Number.isFinite(newMetaMs)) return null;
-  const d = withDefaults(deps);
-  const cwd = normCwd((newMeta.payload || {}).cwd, d.platform);
-  if (!cwd) return null;
-  const metaFits = (m) => {
-    const metaMs = ms(m);
-    return !!m && metaMs < newMetaMs && metaMs > newMetaMs - BREAK_GAP_MS
-      && normCwd((m.payload || {}).cwd, d.platform) === cwd;
-  };
-  let best = null;
-  for (const file of safe(() => d.listRollouts(), [])) {
-    if (file === transcriptPath) continue;
-    // The same window metaFits applies to session_meta, read off the name before any stat.
-    if (!nameMayStartIn(file, newMetaMs - BREAK_GAP_MS, newMetaMs)) continue;
-    const mtime = safe(() => d.statMtimeMs(file), NaN);
-    if (!(mtime >= newMetaMs - BREAK_GAP_MS && mtime <= newMetaMs + MTIME_SLACK_MS)) continue;
-    // This runs inside the Stop hook, and in a busy 6 h window most candidates belong to other
-    // projects: session_meta's time and cwd are checked on the head before the whole-file read.
-    if (!metaFits(metaOf(safe(() => d.readHead(file), [])))) continue;
-    const all = safe(() => d.readAll(file), []);
-    const m = metaOf(all);
-    if (!metaFits(m)) continue;
-    const wait = trailingPlanWait(all);
-    if (!wait || !samePlan(wait.planText, planText) || !(wait.waitStartMs < newMetaMs)) continue;
-    if (best && wait.waitStartMs <= best.waitStartMs) continue;
-    best = { transcriptPath: file, sessionId: (m.payload || {}).id, waitStartMs: wait.waitStartMs };
-  }
-  return best;
 }

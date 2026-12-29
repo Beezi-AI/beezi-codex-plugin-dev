@@ -1,4 +1,4 @@
-import { recordLoginFailure, recordLastAuthState } from './telemetry-auth.mjs';
+import { recordLoginFailure, recordLastAuthState, clearLinkRejected } from './telemetry-auth.mjs';
 import { AUTH_REASONS, AUTH_STATES } from './diagnostics.mjs';
 import { currentSessionWorkspace, resolveTargets } from './workspace.mjs';
 // A DEFAULT import, not a named one: tools/hermetic-env.mjs patches the child_process object, and
@@ -419,6 +419,9 @@ async function performGuardedLogin(deps) {
 
   const existingByEmail = await findByEmail(email, d);
   const finish = async (outcome, key, account, storedIn) => {
+    // A finished sign-in as this account ends the re-login reminder's clock, a 'link' stamp included; if the
+    // link is still refused, the worker's next probe starts a new one. Never throws.
+    clearLinkRejected(key);
     const result = { outcome, key, account, defaultKey: await getDefaultKey(d), who, storedIn, apiBase: base };
     onStep(result);
     return result;

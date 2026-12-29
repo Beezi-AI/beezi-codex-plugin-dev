@@ -12,6 +12,8 @@ import { anonymizeReport } from './anonymize.mjs';
 // 1MB of headroom keeps every chunk comfortably inside both.
 export const MAX_CHUNK_ITEMS = 50;
 export const MAX_BODY_BYTES = 4 * 1024 * 1024;
+// The routes' cap on a chunk's spans[].
+export const MAX_CHUNK_SPANS = 100;
 
 // postJson's 3s default exists to protect the 10s hook budget. The audit is a foreground command
 // and the server ingests a chunk's reports sequentially, which is seconds to tens of seconds.
@@ -59,6 +61,8 @@ export const isKeyMissing = (result) =>
 export const KEY_MISSING_MESSAGE = 'Beezi: this workspace receives de-identified data but this machine has no key yet. '
   + 'Sign in to Beezi again (login skill); if this repeats, contact your workspace admin.';
 
+const spanOf = (timeline) => ({ sessionId: timeline.sessionId, started_at: timeline.started_at, ended_at: timeline.ended_at });
+
 const wireBytes = (reports, timelines = []) =>
   Buffer.byteLength(JSON.stringify({ sessions: reports, timelines }), 'utf-8');
 
@@ -73,6 +77,11 @@ const wireBytes = (reports, timelines = []) =>
 // a split session — the server applies it once the session has stored anything). Timelines are
 // small next to the 1MB headroom over the route's 5mb limit, so the split path does not re-run
 // its byte math over them; the normal path counts them.
+//
+// A group's timeline also gives the chunk its span ({ sessionId, started_at, ended_at }: the
+// timeline's own ends), which goes out instead of the timeline (`timelines` only once the server
+// predates spans), at most MAX_CHUNK_SPANS per chunk; every part of a split session carries it. A
+// span's bytes are within its timeline's.
 export function planChunks(sessionGroups, { maxItems = MAX_CHUNK_ITEMS, maxBytes = MAX_BODY_BYTES } = {}) {
   const chunks = [];
   let current = null;
@@ -97,6 +106,7 @@ export function planChunks(sessionGroups, { maxItems = MAX_CHUNK_ITEMS, maxBytes
           sessionIds: [group.sessionId],
           partialOf: group.sessionId,
           timelines: first && group.timeline ? [group.timeline] : [],
+          spans: group.timeline ? [spanOf(group.timeline)] : [],
         });
         first = false;
       };
@@ -116,6 +126,7 @@ export function planChunks(sessionGroups, { maxItems = MAX_CHUNK_ITEMS, maxBytes
     if (
       current &&
       (current.reports.length + reports.length > maxItems ||
+        (group.timeline ? current.spans.length + 1 > MAX_CHUNK_SPANS : false) ||
         wireBytes(
           [...current.reports, ...reports],
           group.timeline ? [...current.timelines, group.timeline] : current.timelines,
@@ -123,10 +134,13 @@ export function planChunks(sessionGroups, { maxItems = MAX_CHUNK_ITEMS, maxBytes
     ) {
       flushCurrent();
     }
-    if (!current) current = { reports: [], sessionIds: [], timelines: [] };
+    if (!current) current = { reports: [], sessionIds: [], timelines: [], spans: [] };
     current.reports.push(...reports);
     current.sessionIds.push(group.sessionId);
-    if (group.timeline) current.timelines.push(group.timeline);
+    if (group.timeline) {
+      current.timelines.push(group.timeline);
+      current.spans.push(spanOf(group.timeline));
+    }
   }
   flushCurrent();
   return chunks;
@@ -169,8 +183,10 @@ async function readResponseBody(res) {
 // on a multi-workspace account, the caller's per-workspace clone: its `tenantId` becomes
 // X-Beezi-Tenant on every chunk (lib/http.mjs authHeaders) and survives the renewal's spread.
 // `deps.renewSession(stale)`, when given, replaces that per-call renewal with the caller's run-wide one.
+// deps.timelineMode ({ inBand }) is shared by the run's flushes: inBand turns true once a server
+// 400s `spans`, and from then on chunks carry the in-band timelines instead.
 // Returns { chunks, stored, skipped, itemErrors, retryableFailures, permanentRejections,
-//           unattributed, bySession: Map, halt, lastError }.
+//           unattributed, spansUnsupported, bySession: Map, halt, lastError }.
 export async function flushBackfillChunks(sessionGroups, key, session, deps = {}, options = {}) {
   const postJsonImpl = deps.postJsonImpl || postJson;
   const getAccessToken = deps.getAccessToken || _getAccessToken;
@@ -191,6 +207,8 @@ export async function flushBackfillChunks(sessionGroups, key, session, deps = {}
     // summary can say the sessions landed but their timelines did not, instead of leaving an
     // unexplained gap between offered and attached.
     timelinesDropped: 0,
+    // The server predates spans: this flush switched the run to in-band timelines.
+    spansUnsupported: false,
     itemErrors: 0,
     retryableFailures: 0,
     permanentRejections: 0,
@@ -245,9 +263,13 @@ export async function flushBackfillChunks(sessionGroups, key, session, deps = {}
   let sendPlain = false;
   // Whether the latest post went out gzipped; one flush posts strictly one request at a time.
   let lastPostCompressed = false;
+  const timelineMode = deps.timelineMode == null ? { inBand: false } : deps.timelineMode;
+  // What the latest post carried, so a 400 naming a field is read against what was sent.
+  let lastPostSpans = false;
+  let lastPostTimelines = false;
 
-  // `timelines` is omitted when empty so a chunk without them stays byte-identical to the
-  // pre-timeline wire shape.
+  // `spans` and `timelines` are omitted when empty so a chunk without them stays byte-identical
+  // to the wire shape that predates each.
   const post = async (chunk) => {
     // Nothing is on the wire until postJsonImpl runs, so a failed coverage write never reads as a gzip failure.
     lastPostCompressed = false;
@@ -255,12 +277,15 @@ export async function flushBackfillChunks(sessionGroups, key, session, deps = {}
       throw new Error('Could not save workspace replay evidence; upload deferred.');
     }
     lastPostCompressed = !sendPlain && compression != null && compression.enabled === true;
+    const body = { sessions: chunk.reports };
+    lastPostTimelines = timelineMode.inBand === true && chunk.timelines != null && chunk.timelines.length > 0;
+    lastPostSpans = timelineMode.inBand !== true && chunk.spans != null && chunk.spans.length > 0;
+    if (lastPostTimelines) body.timelines = chunk.timelines;
+    if (lastPostSpans) body.spans = chunk.spans;
     return postJsonImpl(
       url,
       session,
-      chunk.timelines && chunk.timelines.length
-        ? { sessions: chunk.reports, timelines: chunk.timelines }
-        : { sessions: chunk.reports },
+      body,
       lastPostCompressed ? { fetchImpl, timeoutMs, gzip: true } : { fetchImpl, timeoutMs },
     );
   };
@@ -418,7 +443,17 @@ export async function flushBackfillChunks(sessionGroups, key, session, deps = {}
       return false;
     }
 
-    if (res.status === 400 && chunk.timelines && chunk.timelines.length && raw.includes('timelines')) {
+    if (res.status === 400 && lastPostSpans && raw.includes('property spans should not exist')) {
+      // A server predating spans 400s the unknown field: this chunk and the rest of the run carry
+      // the in-band timelines instead, and no facts go up.
+      timelineMode.inBand = true;
+      // Apart from inBand, which a version rejection on a new server also sets.
+      timelineMode.spansRejected = true;
+      result.spansUnsupported = true;
+      return sendChunk(chunk, depth, plain);
+    }
+
+    if (res.status === 400 && lastPostTimelines && raw.includes('timelines')) {
       // A server predating the in-band timelines 400s the whole chunk on the unknown field
       // (forbidNonWhitelisted). Retry once without them — losing timelines beats losing the
       // usage; the ledger then counts these sessions delivered, so a later run does not resend
@@ -433,13 +468,16 @@ export async function flushBackfillChunks(sessionGroups, key, session, deps = {}
       // instead of losing (or endlessly resending) the innocent ones.
       const ids = [...new Set(chunk.sessionIds)];
       const splitIds = new Set(ids.slice(0, Math.ceil(ids.length / 2)));
-      const first = { reports: [], sessionIds: [], timelines: [] };
-      const second = { reports: [], sessionIds: [], timelines: [] };
+      const first = { reports: [], sessionIds: [], timelines: [], spans: [] };
+      const second = { reports: [], sessionIds: [], timelines: [], spans: [] };
       for (const report of chunk.reports) {
         (splitIds.has(report.sessionId) ? first : second).reports.push(report);
       }
       for (const timeline of chunk.timelines || []) {
         (splitIds.has(timeline.sessionId) ? first : second).timelines.push(timeline);
+      }
+      for (const span of chunk.spans || []) {
+        (splitIds.has(span.sessionId) ? first : second).spans.push(span);
       }
       first.sessionIds = chunk.sessionIds.filter((id) => splitIds.has(id));
       second.sessionIds = chunk.sessionIds.filter((id) => !splitIds.has(id));

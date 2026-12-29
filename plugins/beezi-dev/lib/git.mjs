@@ -18,6 +18,8 @@ export function git(args, cwd) {
     // Bound the spawn so a hung git can't burn the whole 10s hook budget.
     timeout: 5000,
     killSignal: 'SIGKILL',
+    // A process with no console (the detached upload worker) otherwise opens a visible window per call on Windows.
+    windowsHide: true,
     // Pin the C locale so parsed output (e.g. reflog "checkout: moving from…") stays
     // English regardless of the user's git language settings.
     env: { ...process.env, LC_ALL: 'C', LANG: 'C' },

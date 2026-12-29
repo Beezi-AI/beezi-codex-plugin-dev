@@ -1,5 +1,26 @@
 # Beezi plugin release notes
 
+## 0.30.3 (2026-12-29) — Lighter sessions, a sign-in reminder, and no more flashing windows
+
+### New
+- **Sign-in reminder** — when a Beezi sign-in has been broken for two days, for example because its access was revoked, Beezi asks what to do at the start of the next new Codex session, or at the end of its first reply when Codex can't show a question there: log in now, log in and upload the sessions Beezi missed, or don't remind me. It names the account to sign in as. Skipping covers only this break: if the sign-in breaks again later, Beezi asks again. A network or server problem never triggers it, and it never asks in a run with no one to answer.
+- **Plan links and approval prompts are sent** — Beezi now receives a one-way hash of the folder and plan text, to link a plan to the session that carries it out, and the name of the tool behind each approval prompt. For a workspace that hides any kind of data, the hashes use the workspace's key and MCP tool names are hashed too.
+
+### Improved
+- **Lighter turn ends** — instead of rebuilding and sending a whole session timeline at every turn end, Beezi now sends only what the newest part of the session adds, and builds the timeline itself. Long sessions no longer get slower to upload as they grow.
+- **Past sessions get the same timelines** — sync now sends a past session's timeline data right after its usage lands. A timeline that could not upload is retried by a later sync.
+- **Works with an older Beezi too** — when Beezi does not take the new timeline data yet, the plugin sends whole timelines instead. There, the wait for approving a plan with "Yes, clear context" may not be labelled.
+- **Finished sessions are marked done** — Codex does not say when a session ends, so once a session has been quiet for 30 minutes the plugin tells Beezi it ended, and Beezi builds its final timeline.
+- **Beezi starts without waiting on the network** — when Codex starts a session, the Beezi tools answer at once instead of first reading your saved sign-in and waiting for the Beezi server. The server is contacted on the first real request.
+- **Fewer keychain reads** — your saved sign-in is read once and reused until it changes, instead of on every message. The background upload after each turn now reads it once per account instead of twice. A sign-in, sign-out or token renewal in another window is still picked up on the next message.
+- **Quieter mid-turn checks** — when a hook or the background watcher finds nothing new in a session, the plugin no longer rewrites its saved progress to disk. Mid-turn checks with nothing new also no longer start the background uploader. Turn ends still start it, so the session timeline keeps arriving as before.
+- **Faster start in a folder of many repositories** — Beezi remembers the repositories it has already seen and asks git only about new or changed ones, for at most about 1.5 seconds per start. The rest are picked up on later starts.
+
+### Fixed
+- **No more flashing windows on Windows** — Beezi's background git calls no longer open a console window each.
+- **Beezi still starts when its server is slow or down** — Codex drops a plugin whose tool list fails or takes over 30 seconds. Beezi now offers its sign-in and status tools in that case; the rest are back in your next session.
+- **"Don't remind me" tells you if it could not be saved** — the sign-in reminder no longer says your answer was saved when it was not.
+
 ## 0.28.9 (2026-12-09) — Less work after every turn
 
 ### Improved

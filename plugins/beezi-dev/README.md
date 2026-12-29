@@ -283,6 +283,15 @@ name, which Beezi hashes on arrival.
 
 With Session titles on, session titles, error messages and subagent names are not sent at all.
 
+Timeline data carries digests, never the raw values: the session's folder (normalized by its shape:
+a Windows path resolved and lowercased, a POSIX path resolved, a relative one left out), and the
+first 200 characters of a plan and of a clear-context handoff. For a workspace that hides any kind
+they are `anon:cwd:<hex>` and `anon:plan:<hex>` under the workspace's key, and the name of an MCP
+tool (`mcp__<server>__<tool>`) behind an approval prompt goes up as `anon:tool:<hex>`; Codex's own
+tool names stay as they are. For any other workspace they are SHA-256 hex digests and tool names
+are sent as they are. A session that was sent keyed stays keyed, and without the key the timeline
+data waits until it arrives.
+
 Without the workspace's key on this machine, a hidden kind is never sent raw: live reports for that
 workspace are dropped, and sync stops with a line asking you to sign in again.
 
@@ -490,11 +499,13 @@ sync and the past-sessions upload print how many. Each line is
   comes first. A period under 1 s is not counted. Nothing is counted when
   `approval_policy` is `never`, in bypass mode, when an automatic reviewer rather than you handles
   approvals, or for subagent threads.
-  Markers are local and kept 35 days (longer than the 30-day sync window); a sync after they
-  are pruned, or on another machine, has no approval periods. A plan accepted with "Yes, clear
-  context" starts a new Codex thread; the plugin matches it to the plan session (same cwd, plan
-  text, within 6 hours), appends the `plan_approval` wait to the old session's timeline and
-  re-posts it once from the new session. `docs/timeline-statuses.md` has the evidence rules.
+  Each marker is uploaded with the session's timeline data: its time, the tool name, the permission
+  mode and the subagent id. Markers are kept on this machine for 35 days (longer than the 30-day
+  sync window); a sync after they are pruned, or on another machine, has no approval periods. A
+  plan accepted with "Yes, clear context" starts a new Codex thread; Beezi links it to the plan
+  session from a one-way hash of the folder and of the plan text (same folder, same plan, within
+  6 hours) and adds the `plan_approval` wait to the old session's timeline.
+  `docs/timeline-statuses.md` has the evidence rules.
 
 The report fields and idempotency contract are shared with the Claude plugin, so the server upserts
 are identical. Subagent segments scope the id by agent —
@@ -744,9 +755,13 @@ Measured against Codex CLI 0.153+ / 0.154.0 on Windows.
   ships one. That directory has been removed; every flow is a skill.
 - **The MCP server must survive an unlinked machine.** Codex spawns it eagerly at the start of every
   session, so failing the `initialize` handshake takes the plugin — skills included — down with it
-  and shows the user "MCP client for `beezi` failed to start". Unlinked, the bridge answers
-  `initialize` locally and serves `beezi_login` + `beezi_status`; everything else reports the
-  missing link.
+  and shows the user "MCP client for `beezi` failed to start". The bridge
+  always answers `initialize` locally. Unlinked, it serves `beezi_login` + `beezi_status`;
+  everything else reports the missing link.
+- **The first `tools/list` counts as start-up too.** Measured on codex-cli 0.180.0: Codex fails the
+  server when `tools/list` answers an error or takes more than 30 seconds. So when Beezi errors or
+  has not answered within 20 seconds, the bridge lists `beezi_login` + `beezi_status` instead. The
+  other tools are back in the next session.
 - **Link state is answered in one place.** `lib/link-status.mjs` is the only definition of "linked",
   and every answer carries the API base it was computed against. Before that, the sign-in tool asked
   the raw credentials while the status script asked the refresh-aware accessor, in processes with

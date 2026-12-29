@@ -75,19 +75,26 @@ export function hasSessionIds(entry) {
 // Adds the workspace's entry for the accepted ids, or merges them into it (due now, counts kept);
 // drops entries without ids and workspaces the account left. `override` (a --tenant offer) sends the ids unrouted, and the latest yes decides it;
 // null (a no-ask owe) keeps the entry's flag. `kinds` record the kinds hidden at the latest owe; the upload hashes with its own run's whoami block.
-export function requestHistory(row, tenantId, sessionIds, nowIso, { override = false, kinds = [] } = {}) {
+// `places` narrow the entry's facts retry; an owe or an entry without them is not narrowed, and narrowed owes add up.
+export function requestHistory(row, tenantId, sessionIds, nowIso, { override = false, kinds = [], places = [] } = {}) {
   const entries = pendingHistoryOf(row);
   const ids = sessionIds.filter((id, i) => isId(id) && sessionIds.indexOf(id) === i);
+  const narrowed = Array.isArray(places) ? places.filter((p) => p != null) : [];
+  const samePlace = (a) => (b) => a.kind === b.kind && a.match === b.match;
   if (memberIds(row).indexOf(tenantId) !== -1 && ids.length > 0) {
     const found = entries.find((e) => e.tenantId === tenantId);
     if (found != null) {
       found.sessionIds = found.sessionIds.concat(ids.filter((id) => found.sessionIds.indexOf(id) === -1));
       if (override != null) found.override = override === true;
       found.kinds = unique(kinds);
+      if (narrowed.length === 0) delete found.places;
+      else if (Array.isArray(found.places)) found.places = found.places.concat(narrowed.filter((p) => !found.places.some(samePlace(p))));
       found.requestedAt = nowIso;
       found.lastAttemptAt = null;
     } else {
-      entries.push({ tenantId, sessionIds: ids, override: override === true, kinds: unique(kinds), requestedAt: nowIso, attempts: 0, lastAttemptAt: null, inFlight: false, sent: 0, skipped: 0, retryNoticed: false });
+      const entry = { tenantId, sessionIds: ids, override: override === true, kinds: unique(kinds), requestedAt: nowIso, attempts: 0, lastAttemptAt: null, inFlight: false, sent: 0, skipped: 0, retryNoticed: false };
+      if (narrowed.length > 0) entry.places = narrowed.filter((p, i) => narrowed.findIndex(samePlace(p)) === i);
+      entries.push(entry);
     }
   }
   if (entries.length > 0 || Array.isArray(row.pendingHistory)) row.pendingHistory = entries;

@@ -138,7 +138,8 @@ export async function trackSession({ sessionId, transcriptPath, cwd }, deps = {}
   // upload worker sends under, so the two never send at once (lib/upload-lock.mjs). Rank 1 above the
   // checkpoint's session lock (2) and flushQueue's `shared:queue-<key>` (3): a legal order. A worker
   // that keeps it for the whole wait is sending already — this run then saves on this machine only
-  // (localOnly: no credential, no request; the worker is told the session is due) and says so.
+  // (localOnly: no credential, no request; the worker is told the session is due when the run saved
+  // anything) and says so.
   const input = { session_id: sessionId, transcript_path: transcriptPath, cwd };
   const locked = await withUploadLock(
     () => runCheckpoint(input, {}, { drainRateLimits: true }),

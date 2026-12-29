@@ -14,6 +14,8 @@ import { runDuePendingHistory, pendingHistoryDueNow } from './pending-history-ru
 import { HISTORY_BUSY_RETRY_MS } from './pending-history.mjs';
 import { maybeSpawnUploadWorker as _maybeSpawnUploadWorker } from './upload-trigger.mjs';
 import { routeAbsentFilesFor } from './upload-worker.mjs';
+import { markUploadDue as _markUploadDue } from './upload-due.mjs';
+import { owesFinal as _owesFinal } from './timeline-facts-delivery.mjs';
 import { isQueueFile, isAskFile, isPostableQueueFile, postableQueueNames } from './workspace-queue.mjs';
 import { linkedSessions as _linkedSessions } from './accounts.mjs';
 import { pruneStale as _pruneStale } from './prune.mjs';
@@ -52,7 +54,7 @@ import {
 // `mtimeMs` on the per-session cursor, and lib/prune.mjs sweeps state/ and queue/ at 14 days, which
 // would make every old rollout look brand new.
 //
-//   { version, sessions: { <sessionId>: { mtimeMs, size, at, timelineOwed? } },
+//   { version, sessions: { <sessionId>: { mtimeMs, size, at, timelineOwed?, finalAsked? } },
 //     children: { <agentThreadId>: { mtimeMs, size, root, at } },
 //     prunedAt, historyAt, updatedAt }
 //
@@ -142,6 +144,8 @@ const MAX_SESSIONS_PER_PASS = 5;
  * gets the smaller number, and a fresh machine ramps up over several passes instead of one.
  */
 const MAX_ESTABLISH_PER_PASS = 2;
+/** Idle sessions marked due for their final timeline batch per pass (see `finals` in planPass). */
+const MAX_FINALS_PER_PASS = 2;
 /** Network budget handed to one checkpoint, so a dead server cannot stall a pass. */
 const CHECKPOINT_BUDGET_MS = 8_000;
 /** Files walked between yields to the event loop. This is the MCP-responsiveness knob. */
@@ -527,7 +531,7 @@ function establishedProbe(deps) {
  * Route every discovered session. Pure over its inputs so the whole matrix is testable without a
  * timer, a socket or a real rollout.
  *
- * @returns { due, fresh, quiet, cooling, childrenBySession, captured }
+ * @returns { due, fresh, quiet, idle, cooling, childrenBySession, captured }
  *   due      established sessions whose file moved — ordered oldest-observation-first, capped.
  *            Each carries `timeline`: false while a hook is capturing the session.
  *   fresh    unestablished and still moving — path B, the coverage-gated establishment.
@@ -535,6 +539,8 @@ function establishedProbe(deps) {
  *   cooling  how many due sessions were held back by their cooldown this pass.
  *   captured `{ entry, timelineOwed }` for sessions another checkpoint already read in full:
  *            observed, never checkpointed.
+ *   idle     observed, unchanged, owing no timeline and still for the active window, not yet asked
+ *            for a final at this observation (`finalAsked`, dropped when a new one is recorded).
  *
  * HOOKS AND THE WATCHER (CX-P1). Without these rules every hooked turn is captured twice, and each
  * watcher capture has the upload worker re-read the whole rollout for the timeline:
@@ -576,6 +582,7 @@ export function planPass(input = {}) {
   const fresh = [];
   const quiet = [];
   const captured = [];
+  const idle = [];
   let cooling = 0;
 
   for (const entry of tops.values()) {
@@ -590,7 +597,10 @@ export function planPass(input = {}) {
     const childMoved = movedChildren.has(entry.sessionId);
     const changed = childMoved || changedSince(prior, entry);
     const owedBefore = !!prior && prior.timelineOwed;
-    if (!changed && !owedBefore) continue;
+    if (!changed && !owedBefore) {
+      if (nowMs - entry.mtimeMs >= activeWindowMs && record.sessions[entry.sessionId].finalAsked !== true) idle.push(entry);
+      continue;
+    }
     // Only sessions that moved or owe a timeline get here, so an idle pass stats no marker. A marker
     // from the future (clock skew) proves nothing about the hooks, so it reads as no marker.
     const stampedRaw = hookStampedAt(entry.sessionId);
@@ -638,7 +648,7 @@ export function planPass(input = {}) {
     due.push({ sessionId: rootId, transcriptPath: null, cwd: null, mtimeMs: null, size: null, synthetic: true });
   }
 
-  return { due, fresh, quiet, cooling, childrenBySession, captured, deferred: candidates.length - due.length };
+  return { due, fresh, quiet, idle, cooling, childrenBySession, captured, deferred: candidates.length - due.length };
 }
 
 // ── Durable success ─────────────────────────────────────────────────────────────────────────
@@ -868,6 +878,15 @@ export async function runWatchPass(deps = {}, options = {}) {
     dirty = true;
   }
 
+  // Idle sessions whose server-held facts no final covers yet, capped; the rest are asked for at this observation.
+  const owesFinal = orDefault(deps.owesFinal, _owesFinal);
+  const finals = [];
+  for (const entry of plan.idle) {
+    if (finals.length >= MAX_FINALS_PER_PASS) break;
+    if (owesFinal(entry.sessionId, entry)) finals.push(entry);
+    else { record.sessions[entry.sessionId].finalAsked = true; dirty = true; }
+  }
+
   // Discovery is credential-free, and so is Path A: its checkpoints are local-only, and the accounts
   // they queue for come from the index. The full env guard and `linkedSessions` (a keyring read per
   // account) run only when this pass asks the server: a session to establish (B), an audit that is
@@ -879,7 +898,7 @@ export async function runWatchPass(deps = {}, options = {}) {
   let pendingDue = false;
   try { pendingDue = await orDefault(deps.pendingHistoryDue, pendingHistoryDueNow)({ now: nowFn }); } catch { pendingDue = false; }
   const needsTokens = plan.fresh.length > 0 || (plan.quiet.length > 0 && historyDue) || pendingDue;
-  const needsAccounts = plan.due.length > 0 || needsTokens;
+  const needsAccounts = plan.due.length > 0 || finals.length > 0 || needsTokens;
   let sessions = [];
   if (needsTokens) {
     // `linkedSessions` is this module's real-work seam now that the pass resolves accounts rather
@@ -999,6 +1018,17 @@ export async function runWatchPass(deps = {}, options = {}) {
         continue;
       }
       await checkpointOne(entry.sessionId, entry, { writtenAtMs: lastWriteMs(entry, kids) });
+    }
+    // The worker's checkpoint delivers it under every live gate; delivery sends `final` on a rollout idle this long.
+    for (const entry of finals) {
+      let marked = null;
+      try {
+        marked = orDefault(deps.markUploadDue, _markUploadDue)(entry.sessionId, { transcriptPath: entry.transcriptPath, cwd: entry.cwd, timeline: true });
+      } catch { marked = null; }
+      if (marked == null) continue;
+      record.sessions[entry.sessionId].finalAsked = true;
+      dirty = true;
+      handOff = true;
     }
   }
 

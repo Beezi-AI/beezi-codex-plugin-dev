@@ -9,7 +9,7 @@ import {
   AccountStatus, AcceptRefusal, describeAccount, getAccount, listAccounts, recordOffer, acceptOffer, owePastSessions, takeAnsweredListing,
 } from './accounts.mjs';
 import { isMultiTenant, newFoldersOf, NEW_FOLDERS_SOURCE, joinTenantNames } from './workspace.mjs';
-import { usesRules, routeForDir, createRouteContext } from './workspace-rules.mjs';
+import { usesRules, createRouteContext, inPlaces, dirInPlaces } from './workspace-rules.mjs';
 import { ANONYMIZATION_UNKNOWN, anonymizationFor, kindsOf, pastSessionsOf } from './anonymization.mjs';
 import { whoami as _whoami } from './whoami.mjs';
 import {
@@ -275,8 +275,16 @@ function printRunResult(result, options) {
   if (result.compressedUnsupported > 0) {
     console.log(`  ${compressedSkippedLine(result.compressedUnsupported)}`);
   }
+  printPending(result);
   if (options.noteFirst !== true) console.log(PLAN_NOTE);
   return 0;
+}
+
+// The timelines a past run still owes this workspace, when there are any.
+function printPending(result) {
+  if (result.timelinesPending > 0) {
+    console.log(`  ${plural(result.timelinesPending, 'session timeline')} will upload with your next sync that finds new sessions.`);
+  }
 }
 
 // ── which workspaces ───────────────────────────────────────────────────────────────────────
@@ -335,19 +343,6 @@ function checkOf(row, run, seam) {
   });
 }
 
-// A re-opened place matches a route by its rule key, or New folders by the route's source.
-function inPlaces(route, places) {
-  return route != null && places.some((p) => (p.kind === NEW_FOLDERS_SOURCE
-    ? route.source === NEW_FOLDERS_SOURCE
-    : route.key != null && route.key.kind === p.kind && route.key.match === p.match));
-}
-
-// A session's folder is in a place when the place's rule would route it, by prefix, so a repo under a folder place counts.
-function dirInPlaces(dir, places, ctx) {
-  const workspaceRules = places.filter((p) => p.kind !== NEW_FOLDERS_SOURCE).map((p) => ({ kind: p.kind, match: p.match, tenantIds: ['w'] }));
-  return typeof dir === 'string' && dir !== '' && routeForDir({ tenants: [{ id: 'w' }], workspaceRules }, dir, ctx) != null;
-}
-
 // The places a rule or New folders re-opened since the last decline or settle.
 function reopenedPlaces(record) {
   const open = record.state === OfferState.RESCAN || record.state === OfferState.READY;
@@ -374,7 +369,7 @@ const clearIfChanged = (tenantId) => (fresh, freshRow) => (
 
 // The list-only run for one workspace. With past: a later changedAt re-opens the whole offer (its declines and places
 // are cleared first); otherwise remembered declines are left out, and re-opened places limit the list to their sessions.
-// → { result, narrowed: whether re-opened places limited the list, fresh: the run's own whoami answer, or null }.
+// → { result, narrowed: whether re-opened places limited the list, fresh: the run's own whoami answer, or null, places }.
 async function listWorkspace(row, run, { past, save, seam, runCache }) {
   const record = offerRecordOf(row, run.id);
   const selection = {};
@@ -395,8 +390,8 @@ async function listWorkspace(row, run, { past, save, seam, runCache }) {
   );
   const narrowed = places.length > 0;
   // The listed sessions are narrowed to the re-opened places, so the shown ids are what accept uploads.
-  if (!narrowed || !Array.isArray(result.listed)) return { result, narrowed, fresh };
-  return { result: { ...result, listed: result.listed.filter(placeTester(row, run, places, seam)) }, narrowed, fresh };
+  if (!narrowed || !Array.isArray(result.listed)) return { result, narrowed, fresh, places };
+  return { result: { ...result, listed: result.listed.filter(placeTester(row, run, places, seam)) }, narrowed, fresh, places };
 }
 
 function summaryOf(result) {
@@ -432,7 +427,7 @@ function printHeading(row, run) {
 
 // One workspace's shown sessions. Only the run's own whoami answering upload skips the question (R17); the --tenant
 // override (R6) and, in sync, a listed session declined under the fresh choice (R18) always ask.
-function shownOffer(row, run, result, changedAt, fresh, sync) {
+function shownOffer(row, run, result, changedAt, fresh, sync, places) {
   const summary = summaryOf(result);
   const freshBlock = fresh != null && fresh.valid === true ? anonymizationFor(fresh, run.id) : null;
   const freshPast = pastSessionsOf(freshBlock);
@@ -447,6 +442,9 @@ function shownOffer(row, run, result, changedAt, fresh, sync) {
     kinds: kindsOf(freshBlock != null ? freshBlock : anonymizationFor(row, run.id)),
     noAsk: run.override !== true && !asksFirst(freshBlock) && !declined,
     freshChangedAt: orDefault(freshPast.changedAt, null),
+    timelinesPending: orDefault(result.timelinesPending, 0),
+    // The re-opened places the list was narrowed to, owed with the ids so the upload retries facts only inside them.
+    places,
   };
   return offer;
 }
@@ -459,11 +457,11 @@ async function listOutcome(row, run, ctx) {
   if (ctx.past && QUIET_CHECKS.indexOf(checkOf(row, run, ctx.seam)) !== -1) return none(0);
   const past = pastOf(row, run.id);
   const changedAt = changedAtOf(row, run.id);
-  const { result, narrowed, fresh } = await listWorkspace(row, run, ctx);
+  const { result, narrowed, fresh, places } = await listWorkspace(row, run, ctx);
   if (result.reason === 'upload-busy') ctx.uploadBusy = true;
   const stop = stopLine(result, row.key);
   const listed = stop == null && Array.isArray(result.listed) && result.trackingMode !== TrackingMode.DISABLED;
-  if (listed && result.listed.length > 0) return { status: 0, offer: shownOffer(row, run, result, changedAt, fresh, !ctx.past) };
+  if (listed && result.listed.length > 0) return { status: 0, offer: shownOffer(row, run, result, changedAt, fresh, !ctx.past, places) };
   printHeading(row, run);
   if (stop != null) return none(printStop(stop));
   // A busy run lists nothing, and is not "nothing to offer".
@@ -478,18 +476,19 @@ async function listOutcome(row, run, ctx) {
   }
   if (ctx.past) await ctx.save(row.key, run.id, settleUnlessAsked(past));
   console.log(emptyListLine(result, narrowed));
+  printPending(result);
   if (result.compressedUnsupported > 0) console.log(`  ${compressedSkippedLine(result.compressedUnsupported)}`);
   return none(0);
 }
 
 // Shown is a decline until the developer says yes (K6): this is the only place a shown question records one.
-async function recordAsked(row, { run, changedAt, ids: offeredIds, kinds: shownKinds, summary }, ctx) {
+async function recordAsked(row, { run, changedAt, ids: offeredIds, kinds: shownKinds, summary, places }, ctx) {
   const past = pastOf(row, run.id);
   await ctx.save(row.key, run.id, (fresh) => {
     const remembered = fresh == null || isStaleRecord(past, fresh) ? [] : offerIdsOf(fresh.declinedIds);
     return {
       state: OfferState.DECLINED, changedAt, offeredIds, declinedIds: union(remembered, offeredIds), shownKinds, summary,
-      override: run.override === true,
+      override: run.override === true, askedPlaces: places,
     };
   });
 }
@@ -549,8 +548,10 @@ async function uploadOwed(row, tenantIds, deps) {
   const onResult = (entry, result) => {
     ran.push(entry.tenantId);
     const outcome = classifyRun(result, false);
-    if (outcome === RunOutcome.CLEAN) uploaded.push(entry.tenantId);
-    else if (outcome !== RunOutcome.BUSY) status = Math.max(status, 1, result == null ? printStop(UPLOAD_FAILED) : printRunResult(result, options));
+    if (outcome === RunOutcome.CLEAN) {
+      uploaded.push(entry.tenantId);
+      printPending(result);
+    } else if (outcome !== RunOutcome.BUSY) status = Math.max(status, 1, result == null ? printStop(UPLOAD_FAILED) : printRunResult(result, options));
   };
   const done = await seam.runPendingHistory(row.key, withProgress(seam, deps), { tenantIds, onResult });
   // A busy run skips the rest of its pass without a result.
@@ -574,7 +575,7 @@ async function uploadNoAsk(row, noAsk, single, ctx) {
   const nowIso = new Date(ctx.seam.now()).toISOString();
   const owed = [];
   for (const o of noAsk) {
-    const { ids } = await owePastSessions(row.key, o.run.id, o.ids, o.kinds, nowIso, o.freshChangedAt);
+    const { ids } = await owePastSessions(row.key, o.run.id, o.ids, o.kinds, nowIso, o.freshChangedAt, o.places);
     if (ids.length > 0) owed.push(o);
   }
   if (owed.length === 0) return { status: 0, notices: 0 };
@@ -608,6 +609,8 @@ async function presentOffers(row, offers, ctx) {
   // The accept run uploads only the shown ids, so the offer is the one place these are reported.
   const compressed = Math.max.apply(null, offers.map((o) => o.compressed));
   if (compressed > 0) console.log(`  ${compressedSkippedLine(compressed)}`);
+  // A preview runs nothing, so it says what is owed; a real run says it with its result.
+  if (ctx.dryRun) printPending({ timelinesPending: offers.reduce((sum, o) => sum + o.timelinesPending, 0) });
   const { status, notices } = noAsk.length === 0 ? { status: 0, notices: 0 } : await uploadNoAsk(row, noAsk, offers.length === 1, ctx);
   // Recorded after the uploads, so an upload cut short leaves no decline for a question never printed.
   for (const offer of asks) await recordAsked(row, offer, ctx);
@@ -669,16 +672,16 @@ export async function offerCommand({ key = null, past = false, tenantIds = [], d
 
 // ── setup ──────────────────────────────────────────────────────────────────────────────────
 
-// Each open run's --past list, printing nothing → { counted: [{ run, result, fresh }], stop: the first failure's { text, error } or null }.
+// Each open run's --past list, printing nothing → { counted: [{ run, result, fresh, places }], stop: the first failure's { text, error } or null }.
 async function countRuns(row, runs, ctx) {
   const counted = [];
   for (const run of runs) {
     if (QUIET_CHECKS.indexOf(checkOf(row, run, ctx.seam)) !== -1) continue;
-    const { result, fresh } = await listWorkspace(row, run, ctx);
+    const { result, fresh, places } = await listWorkspace(row, run, ctx);
     let stop = stopLine(result, row.key);
     if (stop == null && !Array.isArray(result.listed)) stop = { text: WRITER_BUSY_LINE, error: false };
     if (stop != null) return { counted, stop };
-    if (result.trackingMode !== TrackingMode.DISABLED && result.listed.length > 0) counted.push({ run, result, fresh });
+    if (result.trackingMode !== TrackingMode.DISABLED && result.listed.length > 0) counted.push({ run, result, fresh, places });
   }
   return { counted, stop: null };
 }
@@ -714,14 +717,14 @@ export async function consentedCommand({ key }, deps = {}) {
   }
   const nowIso = new Date(seam.now()).toISOString();
   const owed = [];
-  for (const { run, result, fresh } of counted) {
+  for (const { run, result, fresh, places } of counted) {
     // A workspace the listing did not show is owed nothing.
     if (!Array.isArray(shownKinds[run.id])) continue;
     const freshBlock = fresh != null && fresh.valid === true ? anonymizationFor(fresh, run.id) : null;
     const kinds = kindsOf(freshBlock != null ? freshBlock : anonymizationFor(row, run.id));
     const changedAt = orDefault(pastSessionsOf(freshBlock).changedAt, null);
     const listedIds = consentedIds(row, run.id, result.listed).filter((id) => shownIds.indexOf(id) !== -1);
-    const { ids } = await owePastSessions(row.key, run.id, listedIds, kinds, nowIso, changedAt);
+    const { ids } = await owePastSessions(row.key, run.id, listedIds, kinds, nowIso, changedAt, places);
     if (ids.length > 0) owed.push({ tenantId: run.id, ids });
   }
   if (owed.length === 0) return printUploading([], 0);

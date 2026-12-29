@@ -44,6 +44,7 @@ export function loadLedger(key, identity = null, tenantId = null) {
   // Added after v1 shipped, so a ledger written before it has no such key. Normalised here rather
   // than guarded at every use site.
   if (!raw.subagents || typeof raw.subagents !== 'object') raw.subagents = {};
+  if (!raw.factsPending || typeof raw.factsPending !== 'object') raw.factsPending = {};
   return raw;
 }
 
@@ -53,6 +54,7 @@ function emptyLedger(identity) {
     identity: orDefault(identity, null),
     sessions: {},
     subagents: {},
+    factsPending: {},
     updatedAt: null,
   };
 }
@@ -120,6 +122,25 @@ export function subagentLinesFor(ledger, sessionId) {
   return lines && typeof lines === 'object' ? lines : {};
 }
 
+// A landed session whose timeline facts the server has not confirmed yet. Kept apart from
+// `sessions`: the next run uploads only the facts and never re-sends its usage.
+export function markFactsPending(ledger, sessionId, { at = new Date() } = {}) {
+  if (ledger.factsPending == null) ledger.factsPending = {};
+  ledger.factsPending[sessionId] = { at: at.toISOString() };
+  ledger.updatedAt = at.toISOString();
+  return ledger;
+}
+
+export function clearFactsPending(ledger, sessionId) {
+  if (ledger.factsPending != null) delete ledger.factsPending[sessionId];
+  return ledger;
+}
+
+export function isFactsPending(ledger, sessionId) {
+  const pending = ledger == null ? undefined : ledger.factsPending;
+  return Object.prototype.hasOwnProperty.call(pending == null ? {} : pending, sessionId);
+}
+
 // The on-disk record, or null when there is nothing mergeable there. Same shape gate as
 // loadLedger, minus the identity substitution — a merge must see the identity exactly as written.
 function readLedgerRaw(key, tenantId) {
@@ -145,6 +166,8 @@ function laterOf(a, b) {
 //   sessions  union; ours wins a collision, because a markImported we are holding is newer than
 //             the row that was on disk when we loaded.
 //   updatedAt the later of the two.
+//   factsPending ours as it stands: only this run (under the history run lock) marks or clears it, so a
+//             union would bring back a clear.
 export function mergeLedger(ledger, disk) {
   if (!disk) return ledger;
   // Byte-for-byte the rule loadLedger:34 applies, including the null case: an UNIDENTIFIED caller

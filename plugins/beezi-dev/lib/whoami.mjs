@@ -27,7 +27,7 @@ function parseTenants(raw) {
 
 // Resolve one session's validity/identity against the portal.
 // Returns { valid: true, email, name, tenantId, tenantName, tenantTier, trackingMode,
-// tenants, anonymization } | { valid: false } | null (offline/unknown). trackingMode gates live reporting.
+// tenants, anonymization } | { valid: false, status: 401 | 403 } | null (offline/unknown). trackingMode gates live reporting.
 //
 // `session` is { token, clientId }, not a bare token — getJson demands it, because the client id
 // has to travel with the bearer once a machine can have several accounts linked.
@@ -45,7 +45,8 @@ export async function whoami(session, deps = {}) {
   const base = deps.base || apiBase();
   try {
     const res = await getJson(`${base}${ENDPOINTS.whoami}`, session, deps);
-    if (res.status === 401 || res.status === 403) return { valid: false };
+    // The status rides along: only a 401 says a new sign-in could help; a 403 never does.
+    if (res.status === 401 || res.status === 403) return { valid: false, status: res.status };
     if (!res.ok) return null;
     let body = {};
     try { body = await res.json(); } catch { /* keep {} */ }

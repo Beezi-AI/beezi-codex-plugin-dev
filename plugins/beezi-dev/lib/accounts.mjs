@@ -281,6 +281,13 @@ export function listAccountsSync() {
   return index === null ? [] : index.accounts;
 }
 
+// The default account of the index exactly as written, for the SessionStart hook: getDefaultKey goes
+// through readIndex, which can run the one-time conversion. Null when there is no usable index.
+export function getDefaultKeySync() {
+  const index = normalize(readJson(accountsIndexFile(), null));
+  return index === null ? null : index.default;
+}
+
 export async function getAccount(key, deps = {}) {
   return (await listAccounts(deps)).find((a) => a.key === key) || null;
 }
@@ -465,7 +472,7 @@ export async function takeHistoryResults(key, limit = null, deps = {}) {
 
 // A finished upload leaves an offer in these states as it is.
 const UNSETTLED_STATES = [OfferState.RESCAN, OfferState.DECLINED, OfferState.READY];
-const OFFER_FIELDS = ['state', 'changedAt', 'scanAt', 'offeredIds', 'declinedIds', 'shownKinds', 'summary', 'places', 'override'];
+const OFFER_FIELDS = ['state', 'changedAt', 'scanAt', 'offeredIds', 'declinedIds', 'shownKinds', 'summary', 'places', 'override', 'askedPlaces'];
 
 export const AcceptRefusal = Object.freeze({ NONE: 'none', CHANGED: 'changed' });
 
@@ -541,16 +548,18 @@ export async function acceptOffer(key, tenantId, token, nowIso, deps = {}) {
     // Only printing the question records DECLINED; its token binds the shown ids and the kinds it showed as hidden.
     if (record.state !== OfferState.DECLINED || token !== offerToken(ids, shown)) return { ids: [], refused: AcceptRefusal.CHANGED };
     const kinds = kindsOf(anonymizationFor(found, tenantId));
-    if (!owe(found, tenantId, ids, kinds, nowIso, record.override === true, changedAtOf(found, tenantId))) return { ids: [], refused: AcceptRefusal.NONE };
+    // A record from before askedPlaces owes no narrowing.
+    const places = Array.isArray(record.askedPlaces) ? record.askedPlaces : [];
+    if (!owe(found, tenantId, ids, kinds, nowIso, record.override === true, changedAtOf(found, tenantId), places)) return { ids: [], refused: AcceptRefusal.NONE };
     writeIndex(index);
     return { ids, refused: null };
   });
 }
 
-// Owes `ids` to the workspace, hiding `kinds`, and settles its offer under `changedAt`.
+// Owes `ids` to the workspace, hiding `kinds` and narrowed to `places`, and settles its offer under `changedAt`.
 // `override` null keeps an existing entry's flag. → false when the account no longer has the workspace, which gets no entry.
-function owe(found, tenantId, ids, kinds, nowIso, override, changedAt) {
-  if (!requestHistory(found, tenantId, ids, nowIso, { override, kinds }).some((e) => e.tenantId === tenantId)) return false;
+function owe(found, tenantId, ids, kinds, nowIso, override, changedAt, places) {
+  if (!requestHistory(found, tenantId, ids, nowIso, { override, kinds, places }).some((e) => e.tenantId === tenantId)) return false;
   const record = offerRecordOf(found, tenantId);
   applyOffer(found, tenantId, {
     state: OfferState.SETTLED,
@@ -562,13 +571,13 @@ function owe(found, tenantId, ids, kinds, nowIso, override, changedAt) {
 
 // A no-ask workspace's shown ids, owed and settled without a question (R4) under the fresh whoami's `changedAt`; only a
 // yes decides an entry's override. → { ids }, empty when nothing was owed.
-export async function owePastSessions(key, tenantId, ids, kinds, nowIso, changedAt, deps = {}) {
+export async function owePastSessions(key, tenantId, ids, kinds, nowIso, changedAt, places = [], deps = {}) {
   return mutate(deps, () => {
     const index = readIndexForMutation();
     const found = index.accounts.find((a) => a.key === key);
     // A pending --tenant entry uploads unrouted, so new ids wait, unsettled, until it settles.
     const overridden = found && pendingHistoryOf(found).some((e) => e.tenantId === tenantId && e.override === true);
-    if (!found || overridden || !owe(found, tenantId, ids, kinds, nowIso, null, changedAt)) return { ids: [] };
+    if (!found || overridden || !owe(found, tenantId, ids, kinds, nowIso, null, changedAt, places)) return { ids: [] };
     writeIndex(index);
     return { ids };
   });
@@ -715,8 +724,9 @@ function sessionFor(a, auth) {
  * THE GUARD RUNS ONCE, HERE. Each credential read is a PowerShell spawn on Windows (~1.1 s), and
  * the environment guard itself reads every account's blob. Left to getAuthentication it ran once
  * per account, so N accounts cost N·(N+1) reads (6 for two accounts); checked once and passed down
- * as `guardChecked`, they cost N for the guard plus N for the tokens. A refusal drops every
- * account, exactly as N refusals from getAuthentication did.
+ * as `guardChecked`, they cost N for the guard plus N for the tokens — and since the revision-checked cache in
+ * lib/credentials.mjs, the token reads hit what the guard just read, so N in all (CX-P6). A refusal
+ * drops every account, exactly as N refusals from getAuthentication did.
  */
 export async function linkedSessions(deps = {}) {
   const { getAuthentication } = await import('./token.mjs');

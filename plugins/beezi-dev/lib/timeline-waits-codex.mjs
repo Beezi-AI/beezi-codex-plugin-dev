@@ -10,7 +10,7 @@ import { ASKING_POLICIES, approvalLabel } from './codex-permissions.mjs';
 // PermissionRequest markers.
 const MIN_APPROVAL_WAIT_MS = 1000;
 
-function argsOf(raw) {
+export function argsOf(raw) {
   if (raw && typeof raw === 'object') return raw;
   try { return JSON.parse(raw); } catch { return null; }
 }
@@ -32,13 +32,13 @@ export function isTimelineUserPrompt(rec) {
     && !isBackgroundNotification(rec);
 }
 
-function callName(p) {
+export function callName(p) {
   if (p.type !== 'custom_tool_call' || p.name !== 'exec') return p.name;
   const names = toolNamesFromProgram(p.input);
   return names.length === 1 ? names[0] : null;
 }
 
-function callWait(p) {
+export function callWait(p) {
   const args = argsOf(p.arguments) || {};
   // Mixed exec programs have no per-inner-call timestamps. Async questions are not blockers.
   const name = callName(p);

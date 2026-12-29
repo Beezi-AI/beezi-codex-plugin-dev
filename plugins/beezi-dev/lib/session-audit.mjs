@@ -35,6 +35,9 @@ import {
   ledgerDelivered,
   recordSubagentLines,
   subagentLinesFor,
+  markFactsPending,
+  clearFactsPending,
+  isFactsPending,
 } from './audit-ledger.mjs';
 import {
   rolloutStartedAt as _rolloutStartedAt,
@@ -48,6 +51,9 @@ import {
   MAX_CHUNK_ITEMS,
 } from './audit-flush.mjs';
 import { computeSessionTimeline as _computeSessionTimeline } from './session-timeline-codex.mjs';
+import { readAgents as _readAgents } from './subagent-state.mjs';
+import { deliverHistoryFacts as _deliverHistoryFacts } from './timeline-facts-delivery.mjs';
+import { DIAGNOSTIC_SOURCES } from './diagnostics.mjs';
 import { postSessionError as _postSessionError } from './session-error-report.mjs';
 import { resolveTranscriptByCwd } from './transcript-codex.mjs';
 import { lastUsageLine as _lastUsageLine, hasUsage as _hasUsage } from './delta-codex.mjs';
@@ -59,7 +65,7 @@ import { maybeSpawnUploadWorker as _maybeSpawnUploadWorker } from './upload-trig
 import { readUploadStatus as _readUploadStatus, workerWillRetry, workerRetryFailing } from './upload-worker.mjs';
 import { readJson } from './fs-store.mjs';
 import { isMultiTenant, tenantsOf } from './workspace.mjs';
-import { createRouteContext, planSessionRoutes, rulesOf } from './workspace-rules.mjs';
+import { createRouteContext, planSessionRoutes, rulesOf, inPlaces, dirInPlaces } from './workspace-rules.mjs';
 import {
   readTrackingState,
   matchesIdentity,
@@ -87,6 +93,8 @@ const AUDIT_TIMEOUT_MS = 60_000;
 // mid-flight between checkpoints, and backfilling it would re-segment the same lines on different
 // boundaries than the next live report — double-counted spend. Skip and let the user rerun.
 const ACTIVE_SESSION_WINDOW_MS = 30 * 60 * 1000;
+// Failed facts uploads in a row that stop facts for the rest of the run; the rest stay pending.
+const FACTS_FAILURES_TO_STOP = 3;
 
 // Subagent ids have been canonicalized (to the id the rollout states about itself) since
 // 9b5f13b, 2026-09-10. A live row written before that may carry a different agent_id, and the
@@ -309,9 +317,10 @@ function noteRecent(result, entry) {
 // upload worker's lock, before the history lock — or, with `options.drainQueue === false`, the MCP
 // watcher's pass, not at all: a queue holding a report defers the run to the worker), ask
 // /sessions/coverage how far each session already reaches, and send only what lies past it through
-// the tracking-policy-aware sync route. Timelines ride IN the chunk payload (the tracking-gated
-// standalone timeline route is unreachable for audit tenants); only rate-limit error reports remain a
-// live-only follow-up — and only for sessions the server judged accepted, so a failed session
+// the tracking-policy-aware sync route. Each chunk carries its sessions' spans, and their facts go to
+// the history facts route after it (an older server takes the timelines in the chunk instead; the
+// tracking-gated standalone timeline route is unreachable for audit tenants); only rate-limit error
+// reports remain a live-only follow-up — and only for sessions the server judged accepted, so a failed session
 // stays fully retryable.
 //
 // ONE ACCOUNT per run, named by `options.key` and defaulting to the default account — see
@@ -425,10 +434,19 @@ function emptyAuditResult() {
     permanentRejections: 0,
     followupsAllowed: true,
     timelines: 0,
-    // Client-side twin of `timelines` (which is purely the server's number), so a gap between
+    // Client-side twin of `timelines` (the server's count plus the facts it attached), so a gap between
     // what we sent and what landed is attributable instead of a bare unexplained difference.
     timelinesOffered: 0,
     timelinesDropped: 0,
+    // Offered timelines whose facts the server skipped: it holds no such session (not a failure).
+    timelinesSkipped: 0,
+    // Sessions whose facts are still owed at the end of the run; a later run uploads them.
+    timelinesPending: 0,
+    // The server predates spans, so the run sent in-band timelines and no facts.
+    spansUnsupported: false,
+    // Why facts uploads stopped for the rest of the run: 'unavailable' (404, an older API), 'forbidden'
+    // (403) or 'failed' (three failures in a row).
+    factsStopped: null,
     sessionErrors: 0,
     // ── Reconciliation (G-3-3) ────────────────────────────────────────────────────────────────
     // TRI-STATE, and the distinction is the whole point: `true` = the server answered, `false` =
@@ -623,6 +641,8 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
   const loadLedger = orDefault(deps.loadLedgerImpl, _loadLedger);
   const saveLedger = orDefault(deps.saveLedgerImpl, _saveLedger);
   const computeSessionTimeline = orDefault(deps.computeSessionTimelineImpl, _computeSessionTimeline);
+  const deliverHistoryFacts = orDefault(deps.deliverHistoryFactsImpl, _deliverHistoryFacts);
+  const readAgents = orDefault(deps.readAgentsImpl, _readAgents);
   const rolloutStartedAtImpl = orDefault(deps.rolloutStartedAtImpl, _rolloutStartedAt);
   const indexSubagentRollouts = orDefault(deps.indexSubagentRolloutsImpl, _indexSubagentRollouts);
   const postSessionError = orDefault(deps.postSessionErrorImpl, _postSessionError);
@@ -695,6 +715,8 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
   const ruleReachesHere = multi && rulesOf(session).some((rule) => rule.tenantIds.indexOf(tenantId) !== -1);
   // Sessions kept only for that reason: one that yields nothing here was routed elsewhere, not empty.
   const viaRuleOnly = new Set();
+  // Sessions routed only to other workspaces: their pending facts are not this workspace's to report.
+  const routedAway = new Set();
   // The live skip runs before the route filter, so it notes the session only when its route reaches this workspace.
   const routesHere = (entry) => {
     if (sessionRoutes == null) return true;
@@ -704,6 +726,25 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
 
   const readsZstd = zstdSupported(deps);
   const candidates = [];
+  // Sessions whose facts a past run still owes: facts only, never their usage again.
+  const factsRetry = [];
+  let factsPruned = false;
+  const listedIds = new Set(all.map((entry) => entry.sessionId));
+  // Every pending session this workspace can still retry, touched by this run or not.
+  // A session a Don't-track rule now excludes is not retried, so it is not counted; it stays owed.
+  const countPending = () => {
+    const pending = ledger.factsPending == null ? {} : ledger.factsPending;
+    result.timelinesPending = Object.keys(pending)
+      .filter((id) => listedIds.has(id) && !routedAway.has(id) && !viaRuleOnly.has(id)
+        && !(excludedSessionIds != null && excludedSessionIds.has(id))).length;
+  };
+  const owesFacts = (entry) => isFactsPending(ledger, entry.sessionId) && !viaRuleOnly.has(entry.sessionId);
+  // A narrowed offer's run (options.retryPlaces) retries owed facts only inside its places, matched as the offer narrowed its list.
+  const retryPlaces = Array.isArray(options.retryPlaces) ? options.retryPlaces : [];
+  const placeCtx = retryPlaces.length > 0 ? createRouteContext() : null;
+  const inRetryPlaces = (entry) => retryPlaces.length === 0
+    || (sessionRoutes != null && inPlaces(sessionRoutes.get(entry.sessionId), retryPlaces))
+    || dirInPlaces(entry.cwd, retryPlaces, placeCtx);
   for (const entry of all) {
     if (live && (entry.sessionId === live.sessionId || entry.transcriptPath === live.transcriptPath)) {
       result.live += 1;
@@ -718,6 +759,7 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
       if (route == null || route.tenantIds.indexOf(tenantId) === -1) {
         if (!ruleReachesHere) {
           result.routedElsewhere += 1;
+          routedAway.add(entry.sessionId);
           continue;
         }
         viaRuleOnly.add(entry.sessionId);
@@ -733,10 +775,28 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
     }
     // The 30-day window (MAX_SESSION_AGE_MS). Counted, not silently dropped: `candidates === 0`
     // otherwise prints "nothing new to upload" on a machine that plainly has older history.
-    if (entry.mtimeMs < ageCutoffMs) { result.tooOld += 1; continue; }
+    if (entry.mtimeMs < ageCutoffMs) {
+      result.tooOld += 1;
+      // Never retried past the window, so its facts are no longer owed.
+      if (options.listOnly !== true && isFactsPending(ledger, entry.sessionId)) {
+        clearFactsPending(ledger, entry.sessionId);
+        factsPruned = true;
+      }
+      continue;
+    }
     if (scope === HistoryScope.PAST && scopeCutoffMs != null && entry.mtimeMs >= scopeCutoffMs) continue;
     if (scope === HistoryScope.LIVE && (scopeCutoffMs == null || entry.mtimeMs < scopeCutoffMs)) continue;
-    if (onlySessionIds != null && !onlySessionIds.has(entry.sessionId)) continue;
+    if (onlySessionIds != null && !onlySessionIds.has(entry.sessionId)) {
+      // The offer lists only sessions with new lines; one whose facts are still owed rides a real run
+      // anyway, under the gates below.
+      if (options.listOnly !== true && owesFacts(entry) && inRetryPlaces(entry)
+        && !(declinedSessionIds != null && declinedSessionIds.has(entry.sessionId))
+        && !(excludedSessionIds != null && excludedSessionIds.has(entry.sessionId))
+        && !(!readsZstd && isCompressedRolloutName(entry.transcriptPath))) {
+        factsRetry.push(entry);
+      }
+      continue;
+    }
     if (declinedSessionIds != null && declinedSessionIds.has(entry.sessionId)) { result.declined += 1; continue; }
     // One-workspace accounts only: a matched Don't-track rule. Moved last (M-3, after active/tooOld)
     // so the skipped count does not also include sessions that were never going to be uploaded
@@ -794,6 +854,7 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
       });
       if (heldInFull(entry, verdict, lastUsageLine)) {
         result.covered += 1;
+        if (owesFacts(entry)) factsRetry.push(entry);
         continue;
       }
       if (splitBookkeeping && verdict.reason !== DeferReason.UNAVAILABLE) {
@@ -819,6 +880,7 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
   result.candidates = candidates.length;
 
   if (options.listOnly === true) {
+    countPending();
     result.ok = true;
     result.trackingMode = who && who.valid === true ? orDefault(who.trackingMode, null) : null;
     // A gap-deferred session is parsed only to classify its deferral and is never sent, so it is not listed.
@@ -848,7 +910,8 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
   const subscriptionIdentity = accountUuid ? { account_uuid: accountUuid } : {};
   if (registration.organizationUuid) subscriptionIdentity.account_org_uuid = registration.organizationUuid;
 
-  if (accountUuid) {
+  // A run that only retries facts needs no check-in: facts carry no account.
+  if (accountUuid && !(candidates.length === 0 && factsRetry.length > 0)) {
     const registrationBody = checkInBody(registration, session);
     if (registrationBody === null) {
       result.reason = BackfillHalt.ANONYMIZATION_KEY_MISSING;
@@ -886,13 +949,18 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
     }
   }
 
-  if (candidates.length === 0) {
+  if (candidates.length === 0 && factsRetry.length === 0) {
+    if (factsPruned) {
+      try { saveLedger(key, ledger, tenantId); } catch { /* best-effort */ }
+    }
+    countPending();
     result.ok = true;
     return result;
   }
 
   // Rate-limit error follow-ups hit a tracking-gated route: a dark-mode tenant would take one
-  // 403 per session. Timelines are exempt — they ride inside the backfill chunks themselves.
+  // 403 per session. Timelines are exempt — their spans ride inside the chunks and their facts go
+  // to the untracked history route.
   // A multi-workspace run asks this workspace: its own whoami's mode (fail-open), and its dark mark.
   const followupsAllowed = multi
     ? !isTenantDark(tracking, tenantId) && !(who && who.valid === true
@@ -932,34 +1000,79 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
 
   // One per run, shared by every flush: the first proxy refusal of gzip turns it off for the rest of the run.
   const compression = { enabled: true };
+  // One per run, shared by every flush: the first server that 400s spans switches the run to in-band timelines.
+  const timelineMode = { inBand: false };
+
+  // Sessions marked or retried for facts this run: a batch uploads facts only for the ones it marked.
+  const factsTouched = new Set();
+  let factsFailedInRow = 0;
+  // One facts upload; the ledger keeps the session pending until the server has judged its facts.
+  const deliverFacts = async (sessionId, transcriptPath, timeline, agents, readLines) => {
+    factsTouched.add(sessionId);
+    const facts = await deliverHistoryFacts(sessionId, transcriptPath, timeline, session, {
+      agents,
+      readLines,
+      target: `${key}:${tenantId}`,
+      fetchImpl,
+      renewSession,
+      timeoutMs: AUDIT_TIMEOUT_MS,
+      source: DIAGNOSTIC_SOURCES.SYNC,
+    });
+    // The session that hit it posted its timeline itself; the rest of the run sends them in the chunk.
+    if (facts.versionRejected === true) timelineMode.inBand = true;
+    // The workspace hides repos and its key has not reached this machine: retried once it has.
+    if (facts.status === 'withheld') return;
+    // A 403 on that timeline post (an audit workspace) will not change on a retry; other failures are transient.
+    if (facts.status === 'failed' && !(facts.versionRejected === true && facts.httpStatus === 403)) {
+      factsFailedInRow += 1;
+      if (factsFailedInRow >= FACTS_FAILURES_TO_STOP) result.factsStopped = 'failed';
+      return;
+    }
+    factsFailedInRow = 0;
+    if (facts.status === 'unavailable' || facts.status === 'forbidden') { result.factsStopped = facts.status; return; }
+    if (facts.status === 'attached') result.timelines += 1;
+    else if (facts.status === 'skipped') result.timelinesSkipped += 1;
+    clearFactsPending(ledger, sessionId);
+  };
+
+  // False once another run has taken the lock: the run halts as LOCK_LOST and writes nothing more.
+  let lockLost = false;
+  const holdLease = () => {
+    const renewed = lockHandle.renew({ leaseMs: RUN_LEASE_MS });
+    if (renewed.ok || renewed.reason === 'contended') return true;
+    // With two lanes the first halt is the one reported, so a later one cannot mask LOCK_LOST.
+    if (result.halt === null) result.halt = BackfillHalt.LOCK_LOST;
+    halted = true;
+    lockLost = true;
+    result.lastError = `history run lock ${renewed.reason}`;
+    return false;
+  };
 
   const dispatchBatch = async (batch) => {
     result.plannedReports += batch.reduce((sum, g) => sum + g.reports.length, 0);
 
-    // Renewed once per batch, before the network work rather than after it: the lease has to
+    // Renewed at the top of each batch, before the network work rather than after it: the lease has to
     // outlive the request that is about to start. A renew that reports 'lost' means another run
     // took the lock while this one was parsing, so this batch is ABANDONED unsent — its sessions
     // stay unledgered and eligible, exactly like the halt path.
-    const renewed = lockHandle.renew({ leaseMs: RUN_LEASE_MS });
-    if (!renewed.ok && renewed.reason !== 'contended') {
-      // With two lanes the first halt is the one reported, so a later one cannot mask LOCK_LOST.
-      if (result.halt === null) result.halt = BackfillHalt.LOCK_LOST;
-      halted = true;
-      result.lastError = `history run lock ${renewed.reason}`;
+    if (!holdLease()) {
       for (const group of batch) followups.delete(group.sessionId);
       return;
     }
 
+    // Every post of a flush that starts in-band carries its timelines; spans need facts after it.
+    const inBandFlush = timelineMode.inBand;
     // The current session, and the run's shared renewal so a 401 on either lane refreshes once.
     const flushed = await flushBackfillChunks(
       batch,
       key,
       session,
-      { fetchImpl, renewSession, compression },
+      { fetchImpl, renewSession, compression, timelineMode },
       { timeoutMs: AUDIT_TIMEOUT_MS, endpoint: syncEndpoint() },
     );
     result.plannedChunks += flushed.chunks;
     result.timelinesDropped += orDefault(flushed.timelinesDropped, 0);
+    if (flushed.spansUnsupported === true) result.spansUnsupported = true;
     result.reportsStored += flushed.stored;
     result.reportsSkipped += flushed.skipped;
     result.timelines += flushed.timelines;
@@ -977,6 +1090,11 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
       if (status === BackfillSessionStatus.ACCEPTED || status === BackfillSessionStatus.PARTIAL) {
         result.sessionsImported += 1;
         landed.push(group.sessionId);
+        // A server that rejects spans has no facts route either, even for a lane that flew before it said so.
+        if (group.timeline != null && !inBandFlush && flushed.spansUnsupported !== true && timelineMode.spansRejected !== true) {
+          markFactsPending(ledger, group.sessionId);
+          factsTouched.add(group.sessionId);
+        }
         // The delivered checkpoint (separate from pre-POST attempt evidence): a parent line the
         // server has now accepted from this machine. Written for both modes — it is the evidence
         // that later tells a mid-session coverage gap apart from a session that never landed, and
@@ -1030,10 +1148,26 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
       }
     }
     // Written per dispatch, not once at the end, so Ctrl-C keeps the progress made so far.
-    try { saveLedger(key, ledger, tenantId); } catch { /* best-effort */ }
+    if (!lockLost && holdLease()) {
+      try { saveLedger(key, ledger, tenantId); } catch { /* best-effort */ }
+    }
     if (coverageDirty) {
       saveCoverage(key, coverageRecord, tenantId);
       coverageDirty = false;
+    }
+
+    // Facts only for sessions every part of which landed (rule 8), one session at a time, before the
+    // halt return so sessions that landed ahead of the halt still get their timeline.
+    let factsSent = false;
+    for (const group of batch) {
+      if (result.factsStopped != null) break;
+      if (!isFactsPending(ledger, group.sessionId) || !factsTouched.has(group.sessionId)) continue;
+      if (lockLost || !holdLease()) break;
+      await deliverFacts(group.sessionId, group.transcriptPath, group.timeline, group.agents);
+      factsSent = true;
+    }
+    if (factsSent && !lockLost) {
+      try { saveLedger(key, ledger, tenantId); } catch { /* best-effort */ }
     }
 
     if (flushed.halt) {
@@ -1041,6 +1175,7 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
       halted = true;
       return;
     }
+    if (lockLost) return;
 
     if (followupsAllowed) {
       await mapLimited(landed, FOLLOWUP_CONCURRENCY, async (sessionId) => {
@@ -1207,6 +1342,7 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
           result.deferredGap += 1;
           continue;
         }
+        if (owesFacts(entry)) factsRetry.push(entry);
         // Classify rather than drop on the floor. `empty` is the only benign outcome, so it is the
         // fallback ONLY once every reason worth reporting has been ruled out — telling a user that
         // a session we failed to upload "held no usage data" is the silent loss this exists to end.
@@ -1264,9 +1400,10 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
       // only because a rule sends some of its segments here gets those reports and nothing else.
       const sessionLevel = !viaRuleOnly.has(entry.sessionId);
 
-      // Timeline travels with the session's own chunk. Best-effort: a timeline that fails to
-      // compute never blocks the usage upload. The agent map is handed over rather than re-read —
-      // the checkpoint's sweep entries are ones the (possibly pruned) sidecars would not show.
+      // The timeline gives the chunk its span and is the fallback on an older API; its facts are
+      // re-read after the chunk lands. Best-effort: a timeline that fails to compute never blocks
+      // the usage upload. The agent map is handed over rather than re-read — the checkpoint's sweep
+      // entries are ones the (possibly pruned) sidecars would not show.
       //
       // Not for a children-only upload (the sync's subagent fill on a parent Beezi already holds):
       // the server REPLACES a session's timeline, and its subagent spans come only from hook sidecars,
@@ -1290,7 +1427,7 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
 
       followups.set(entry.sessionId, { sessionErrors: sessionLevel ? sessionErrors : [] });
       await queueGroup(
-        { sessionId: entry.sessionId, reports, timeline, parentMaxLine },
+        { sessionId: entry.sessionId, reports, timeline, parentMaxLine, transcriptPath: entry.transcriptPath, agents },
         Buffer.byteLength(JSON.stringify({ reports, timeline }), 'utf-8'),
         reports.length,
       );
@@ -1303,6 +1440,38 @@ async function runAuditLocked(lockHandle, deps, options, prepared) {
   onProgress({ processed, total: candidates.length, ...result });
   await dispatch({ alone: true });
   await drain();
+
+  // Facts a past run still owes, re-read from the rollout after this run's own uploads.
+  if (!halted && timelineMode.spansRejected !== true && factsRetry.length > 0) {
+    let factsSent = false;
+    for (const entry of factsRetry) {
+      if (result.factsStopped != null) break;
+      factsTouched.add(entry.sessionId);
+      let timeline = null;
+      let agents = {};
+      const { readLines } = createTranscriptMemo({ readLines: deps.readLinesImpl });
+      try { agents = readAgents(entry.sessionId); } catch { agents = {}; }
+      try {
+        const computed = computeSessionTimeline(entry.transcriptPath, entry.sessionId, { readAgents: () => agents, readLines });
+        if (computed && (computed.periods.length > 0 || computed.subagents.length > 0 || computed.plan_events.length > 0)) {
+          timeline = { sessionId: entry.sessionId, ...computed };
+        }
+      } catch { continue; }
+      // Nothing left to time: no facts are owed.
+      if (timeline == null) { clearFactsPending(ledger, entry.sessionId); factsSent = true; continue; }
+      if (!holdLease()) break;
+      result.timelinesOffered += 1;
+      await deliverFacts(entry.sessionId, entry.transcriptPath, timeline, agents, readLines);
+      factsSent = true;
+    }
+    if (factsSent && !lockLost) {
+      try { saveLedger(key, ledger, tenantId); } catch { /* best-effort */ }
+    }
+  }
+  if (factsPruned && !lockLost) {
+    try { saveLedger(key, ledger, tenantId); } catch { /* best-effort */ }
+  }
+  countPending();
 
   if (coverageDirty) {
     saveCoverage(key, coverageRecord, tenantId);

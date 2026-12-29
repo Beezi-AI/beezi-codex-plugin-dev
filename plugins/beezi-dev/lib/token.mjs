@@ -117,9 +117,14 @@ export async function getAuthentication(key, deps = {}, options = {}) {
   let verdict;
   let revokeAfterRelease = false;
   try {
-    // The pre-lock snapshot may already have been rotated by a different hook.
-    creds = await getCreds(key, deps);
-    if (!creds) {
+    // The pre-lock snapshot may already have been rotated by a different hook. Read the store, not
+    // the cache: another process's renewal that reached the store but never committed its record
+    // has already rotated the refresh token the cache still holds, and sending it burns the grant.
+    let storeFailed = false;
+    try { creds = await getCreds(key, deps, { fresh: true }); } catch { storeFailed = true; }
+    if (storeFailed) {
+      verdict = result('unavailable', 'credential-store');
+    } else if (!creds) {
       verdict = result('unlinked', 'no-credentials');
     } else if (fresh(creds) && (!options.forceRefresh || creds.access_token !== before.access_token)) {
       verdict = ready(creds);

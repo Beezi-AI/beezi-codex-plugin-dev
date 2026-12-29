@@ -64,7 +64,11 @@ function startedAtMs(recent, startedAt) {
 // Each pending workspace's runAudit options, limited to the sessions the developer accepted and hashed with the run's own
 // whoami block (history): a --tenant override runs unrouted, the rest as sync plans them; null when no route reaches it.
 function plannedRuns(row, entries, planRuns) {
-  const accepted = (entry) => ({ onlySessionIds: entry.sessionIds, history: true });
+  // A narrowed entry's places limit the run's facts retry; an entry without them retries every owed session in scope.
+  const accepted = (entry) => Object.assign(
+    { onlySessionIds: entry.sessionIds, history: true },
+    Array.isArray(entry.places) && entry.places.length > 0 ? { retryPlaces: entry.places } : {},
+  );
   if (!isMultiTenant(row)) {
     const options = { tenantId: null };
     if (usesRules(row)) options.excludedSessionIds = dontTrackSessionIds(planRuns(row));

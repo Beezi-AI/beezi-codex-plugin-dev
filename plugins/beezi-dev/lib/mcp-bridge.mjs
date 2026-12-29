@@ -60,13 +60,15 @@ import { readUploadStatus as _readUploadStatus, hasPostableWork as _hasPostableW
 // is deliberate — 120s is far beyond any JSON-RPC response body — but it is a cap, not an idle
 // window, and a future abort on a large non-streaming payload will come from here.
 const DEFAULT_TIMEOUT_MS = 120_000;
+// Codex gives an MCP server 30 s to start and counts the first tools/list in it (measured on 0.180.0).
+const DEFAULT_LIST_TIMEOUT_MS = 20_000;
 const SESSION_HEADER = 'mcp-session-id';
 // Every message re-reads the session's read workspace; this bounds that to one read per burst.
 const WORKSPACE_MEMO_MS = 2_000;
 
 // Codex spawns this server eagerly at the start of every session, so an unlinked machine must not
 // make the handshake fail — that reads to the user as "the plugin is broken" and takes the skill
-// down with it. Unlinked, the bridge answers `initialize` locally and serves the two tools defined
+// down with it. The bridge answers `initialize` locally on every path; unlinked, it serves the two tools defined
 // below — signing in and reporting status, LOCAL_TOOLS — so the model always has a way out. That
 // is also the whole auto-login story: Codex's native MCP OAuth only covers streamable-HTTP
 // servers, and using it would put the token in Codex's store while the analytics hooks read
@@ -161,6 +163,7 @@ export function createBridge(deps = {}) {
   const write = deps.write;
   const logError = deps.logError || ((msg) => process.stderr.write(`[beezi-mcp] ${msg}\n`));
   const timeoutMs = orDefault(deps.timeoutMs, DEFAULT_TIMEOUT_MS);
+  const listTimeoutMs = orDefault(deps.listTimeoutMs, DEFAULT_LIST_TIMEOUT_MS);
   const performLogin = deps.performLogin || _performLogin;
   const linkStatus = deps.linkStatus || _linkStatus;
 
@@ -190,9 +193,15 @@ export function createBridge(deps = {}) {
   // producing different upstream sessions: a waiter that inherited another account's would proceed
   // on a session its own bearer was never issued.
   let reinit = null;
-  // Has an `initialize` reached the portal? False while unlinked (we answered it ourselves), so a
-  // machine linked mid-session hands the portal its handshake before the first real request.
+  // Has an `initialize` reached the portal? Never by itself: the bridge answers it, and the first
+  // real request replays it (reinitialize) before posting, linked from the start or mid-session.
   let upstreamReady = false;
+  // Set by each `initialize`; the first request with an id after it claims the start-up side
+  // effects (start-up and handshake failure records) and clears it. A claim refused only because
+  // the machine is not linked, or has no default, is handed back for the first linked request.
+  let startupPending = false;
+  // Counts `initialize`s. A handshake replayed for an older one may publish no upstream state.
+  let initGen = 0;
 
   // `JSON.parse('null')` and `JSON.parse('7')` both succeed, so handleLine's guard lets non-objects
   // through — and these run before the token check, on the very path that exists to keep an
@@ -258,7 +267,22 @@ export function createBridge(deps = {}) {
     return value;
   }
 
+  // The tools/list requests in flight, id -> answered yet. An error to one, or no answer in time,
+  // makes Codex fail the whole server start, so each gets exactly one answer and always a list: the
+  // portal's, or the local tools when the portal cannot give one within the limit.
+  const listings = new Map();
+  const localListing = (id) => ({ jsonrpc: '2.0', id, result: { tools: [...LOCAL_TOOLS] } });
+
   function writeMessage(obj) {
+    if (obj && obj.method === undefined && listings.has(obj.id)) {
+      if (listings.get(obj.id)) return;
+      listings.set(obj.id, true);
+      if (obj.error) {
+        logError(`tools/list failed, listing the local tools: ${obj.error.message}`);
+        write(JSON.stringify(localListing(obj.id)));
+        return;
+      }
+    }
     write(JSON.stringify(obj));
   }
 
@@ -434,7 +458,14 @@ export function createBridge(deps = {}) {
   // them (HTTP 404). Rebuild one transparently — replay initialize (response
   // hidden) and the initialized notification — so the client never notices.
   function reinitialize(session) {
-    const key = scopeOf(session);
+    const scopeKey = scopeOf(session);
+    // Keyed by the `initialize` too: a request after a second one must replay THAT handshake, not
+    // wait on the first one's, which may only land after the second reset everything.
+    const gen = initGen;
+    const key = `${gen}:${scopeKey}`;
+    // A handshake superseded by a newer `initialize` publishes nothing: no session id, no
+    // notifications/initialized on the new session, no upstreamReady.
+    const owner = () => (gen === initGen ? scopeKey : null);
     if (!reinit || reinit.key !== key) {
       // `sessionId = null` stays UNGUARDED: clearing is always safe (the worst it costs is one 404
       // and the recovery that follows), while setting under the wrong account is the pairing this
@@ -445,11 +476,17 @@ export function createBridge(deps = {}) {
         if (!res.ok) {
           // Discarded unread, so `emit` will never reach its release.
           releaseDeadline(res);
-          throw new Error(`re-initialize failed (HTTP ${res.status})`);
+          const error = new Error(`re-initialize failed (HTTP ${res.status})`);
+          // handleMessage answers a 401/403 here as it answers one on the request itself.
+          error.status = res.status;
+          throw error;
         }
-        await emit(res, { silent: true, key });
-        await emit(await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, session), { key });
-        if (isCurrent(key)) upstreamReady = true;
+        await emit(res, { silent: true, key: owner() });
+        if (owner() === null) return;
+        // Silent too: the client sent this notification and expects no answer, so even an error
+        // body the portal returns for it must not reach stdout as an orphan `id: null` error.
+        await emit(await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, session), { silent: true, key: owner() });
+        if (isCurrent(owner())) upstreamReady = true;
       })();
       // Identity-checked, or a slow handshake for the account we have just left would clear the
       // entry belonging to the one we are now on.
@@ -582,7 +619,7 @@ export function createBridge(deps = {}) {
   //     rewrite changes each hook's hash and would revoke trust the user already granted.
   //
   // The verdict is REMEMBERED, not just the fact that it ran: the repair usually happens on the
-  // session's `initialize`, long before the user asks why nothing is tracked, and the trust step it
+  // session's first request (the tools/list after `initialize`), long before the user asks why nothing is tracked, and the trust step it
   // asks for stays outstanding until they do it. A status call later in the same session has to be
   // able to say so.
   let healed = false;
@@ -767,8 +804,8 @@ export function createBridge(deps = {}) {
   // rewrites: `accounts use` is run in a shell while this server is already alive, and a value read
   // once at spawn would keep serving the previous account's analytics for the rest of the session.
   //
-  // Two index reads and one credential read — the same credential read this path has always made,
-  // now with a key. The index reads are a local JSON file; the row supplies the workspace fields,
+  // Two index reads and one credential read — served from lib/credentials.mjs's cache while the
+  // account's control record is unchanged, so usually a file read, not a store read. The index reads are a local JSON file; the row supplies the workspace fields,
   // and its client id only when the credential blob carried none, which is a pre-0.13 migrated row.
   //
   // Answers { key, session } where `session` is null when nothing can be posted: `key` then says
@@ -824,26 +861,29 @@ export function createBridge(deps = {}) {
     return DEFAULT_UNUSABLE_MESSAGE;
   }
 
-  // Unlinked: keep the server alive and useful. `initialize` succeeds locally, the tool list is
-  // exactly LOCAL_TOOLS — signing in and status, both served here — so the model has an obvious way
-  // out, notifications are dropped, and any other tool call is refused with `message`.
+  // Every `initialize`, linked or not, is answered here, before the guard and any account work
+  // (CX-P5): a linked one used to wait on a credential read and the portal, and a failed handshake
+  // takes the whole plugin down. Link state is unknown at this point, so serverInfo names neither.
+  function answerInitialize(msg) {
+    writeMessage({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: (msg.params && msg.params.protocolVersion) || PROTOCOL_VERSION,
+        // listChanged: the tool set grows the moment the machine is linked, or a workspace switches.
+        capabilities: { tools: { listChanged: true } },
+        serverInfo: { name: 'beezi', title: 'Beezi', version: '0.0.0' },
+      },
+    });
+  }
+
+  // Unlinked: keep the server alive and useful. The tool list is exactly LOCAL_TOOLS — signing in
+  // and status, both served here — so the model has an obvious way out, notifications are dropped,
+  // and any other tool call is refused with `message`.
   async function handleUnlinked(msg, ids, message) {
-    if (isInitialize(msg)) {
-      writeMessage({
-        jsonrpc: '2.0',
-        id: msg.id,
-        result: {
-          protocolVersion: (msg.params && msg.params.protocolVersion) || PROTOCOL_VERSION,
-          // listChanged: the tool set grows the moment the machine is linked.
-          capabilities: { tools: { listChanged: true } },
-          serverInfo: { name: 'beezi', title: 'Beezi (not linked)', version: '0.0.0' },
-        },
-      });
-      return;
-    }
     if (!ids.length) return;
     if (isToolsList(msg)) {
-      writeMessage({ jsonrpc: '2.0', id: msg.id, result: { tools: [...LOCAL_TOOLS] } });
+      writeMessage(localListing(msg.id));
       return;
     }
     const local = localToolCall(msg);
@@ -867,6 +907,8 @@ export function createBridge(deps = {}) {
     return `Beezi MCP request failed (HTTP ${res.status}).`;
   }
 
+  const isRejection = (status) => status === 401 || status === 403;
+
   // An abort here is always our own idle deadline — nothing else holds the controller. Saying so
   // beats "The operation was aborted", which reads like a cancelled request the user made.
   function requestFailureMessage(error) {
@@ -878,21 +920,43 @@ export function createBridge(deps = {}) {
   }
 
   async function handleMessage(msg) {
+    if (!isToolsList(msg) || msg.id == null) return routeMessage(msg);
+    listings.set(msg.id, false);
+    const timer = setTimeout(() => writeMessage(localListing(msg.id)), listTimeoutMs);
+    try {
+      await routeMessage(msg);
+    } finally {
+      clearTimeout(timer);
+      if (!listings.get(msg.id)) writeMessage(localListing(msg.id));
+      listings.delete(msg.id);
+    }
+  }
+
+  async function routeMessage(msg) {
     const ids = requestIds(msg);
-    // Remembered even while unlinked, so a link acquired mid-session can replay the client's own
-    // handshake to the portal rather than inventing one.
+    // Remembered, never forwarded: the first request with an id replays it to the portal
+    // (reinitialize), so a link acquired mid-session hands over the client's own handshake too.
     if (isInitialize(msg)) {
       initializeMsg = msg;
+      initGen += 1;
       sessionId = null;
       upstreamReady = false;
       toolsChanged = false;
+      startupPending = true;
+      answerInitialize(msg);
+      return;
     }
+    // reinitialize replays it right after the handshake it belongs to.
+    if (methodOf(msg) === 'notifications/initialized') return;
+    // A notification or a client reply has no upstream session to go to yet. Dropped before the
+    // guard, whose memo miss reads credentials.
+    if (!ids.length && !upstreamReady) return;
 
     const guard = (deps.checkEnvironment || checkEnvironment)();
     if (guard.status !== 'ok' && guard.status !== 'migrated') {
       upstreamReady = false;
       sessionId = null;
-      if (isInitialize(msg) || isToolsList(msg) || !ids.length) {
+      if (isToolsList(msg) || !ids.length) {
         await handleUnlinked(msg, ids);
       } else if (localToolCall(msg) === STATUS_TOOL.name) {
         toolText(msg.id, guard.message || `Beezi environment recovery is ${guard.status}.`);
@@ -901,8 +965,14 @@ export function createBridge(deps = {}) {
       }
       return;
     }
-    const resolved = await resolveAccount(isInitialize(msg));
+    // The first request with an id after initialize carries the start-up side effects. Claimed
+    // before the first await: lines are handled concurrently, and only one request may claim it.
+    const starting = startupPending && ids.length > 0;
+    if (starting) startupPending = false;
+    const resolved = await resolveAccount(starting);
     if (!resolved.session) {
+      // Not linked, or no default: nothing was attempted, so start-up waits for a linked request.
+      if (starting && resolved.key == null && !resolved.blocked) startupPending = true;
       clearNoticeWhileUnlinked();
       await handleUnlinked(msg, ids, await refusalFor(resolved));
       return;
@@ -924,13 +994,16 @@ export function createBridge(deps = {}) {
       sessionId = null;
       upstreamReady = false;
     }
+    // The scope just moved: the new one has no upstream session, and a handshake replayed only to
+    // deliver a notification or reply about the old one would be a request nobody made.
+    if (!ids.length && !upstreamReady) return;
     // First message from a LINKED machine — the earliest point at which installing hooks on the
     // user's behalf is the obviously right thing to do. Its verdict is dropped here and kept for
     // the status tool to surface; nothing about this message's handling depends on it.
     selfHeal();
     // Right after the heal, which is what says whether our hooks are installed at all. Started
-    // here, on the first linked message (usually `initialize` itself), so a fast probe can settle
-    // while the portal round trip is in flight.
+    // here, on the first linked message (in practice the tools/list right after `initialize`), so
+    // a fast probe can settle while the portal round trip is in flight.
     startTrustProbe();
     // Linked machines still ask for these ("re-link me", "why is nothing tracked?"); answer
     // locally rather than forwarding tools the portal does not have.
@@ -943,38 +1016,55 @@ export function createBridge(deps = {}) {
     // Multi-workspace accounts only: their tool results say which workspace they read from.
     const callIds = workspace.tenantId == null ? [] : toolCallIds(msg);
     const note = callIds.length === 0 ? null : { ids: callIds, text: `Beezi: reading from ${workspace.name}.` };
+    // The answer to a 401/403, on the request itself or on a handshake replayed for it. Only a
+    // multi-workspace account sends X-Beezi-Tenant, so only its 403 can be about the workspace.
+    const rejectionMessage = (status) => (status === 403 && session.tenantId != null
+      ? `Beezi denied access to the ${workspace.name} workspace. Check workspace membership and choose an available workspace with the settings skill.`
+      : REJECTED_MESSAGE);
+
+    // The client's handshake reaches the portal here, first or re-run after a 404, so this is where
+    // it can fail. A 401/403 is a rejection, answered as one below, not a handshake failure.
+    const handshake = async () => {
+      try {
+        await reinitialize(session);
+      } catch (error) {
+        if (starting && !isRejection(error && error.status)) {
+          try {
+            (deps.recordIssue || recordIssue)({ code: DIAGNOSTIC_CODES.MCP_HANDSHAKE_TIMEOUT, source: DIAGNOSTIC_SOURCES.MCP_BRIDGE, error });
+          } catch { /* best-effort */ }
+        }
+        throw error;
+      }
+    };
 
     try {
-      if (!upstreamReady && initializeMsg && !isInitialize(msg)) {
-        await reinitialize(session);
+      if (!upstreamReady && initializeMsg) {
+        await handshake();
         if (toolsChanged && isCurrent(scopeOf(session))) {
           toolsChanged = false;
           writeMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
         }
       }
       let res = await post(msg, session);
-      if (res.status === 404 && initializeMsg && !isInitialize(msg)) {
+      if (res.status === 404 && initializeMsg) {
         // Thrown away unread in favour of the retry below: release its timer here or it stays
         // armed for the full idle window with nobody left to clear it.
         releaseDeadline(res);
-        await reinitialize(session);
+        // The session is gone: until the re-run lands, nothing may be posted as if it were not.
+        upstreamReady = false;
+        await handshake();
         res = await post(msg, session);
       }
       try {
         if (res.ok) {
-          if (isInitialize(msg) && isCurrent(scopeOf(session))) upstreamReady = true;
           await emit(res, {
             key: scopeOf(session),
             transform: (m) => annotate(isToolsList(msg) ? withLocalTools(m) : m, note),
           });
           return;
         }
-        if (res.status === 401 || res.status === 403) {
-          // Only a multi-workspace account sends X-Beezi-Tenant, so only its 403 can be about the workspace.
-          const message = res.status === 403 && session.tenantId != null
-            ? `Beezi denied access to the ${workspace.name} workspace. Check workspace membership and choose an available workspace with the settings skill.`
-            : REJECTED_MESSAGE;
-          ids.forEach((id) => errorResponse(id, message));
+        if (isRejection(res.status)) {
+          ids.forEach((id) => errorResponse(id, rejectionMessage(res.status)));
           return;
         }
         const message = await serverErrorMessage(res);
@@ -984,12 +1074,14 @@ export function createBridge(deps = {}) {
         releaseDeadline(res);
       }
     } catch (error) {
-      if (isInitialize(msg)) {
-        try {
-          (deps.recordIssue || recordIssue)({ code: DIAGNOSTIC_CODES.MCP_HANDSHAKE_TIMEOUT, source: DIAGNOSTIC_SOURCES.MCP_BRIDGE, error });
-        } catch { /* best-effort */ }
+      // A replayed handshake the portal rejected (reinitialize carries its status) is answered as an
+      // unlinked machine is: a tools/list lists beezi_login, the tool the rejection names.
+      if (isRejection(error && error.status)) {
+        await handleUnlinked(msg, ids, rejectionMessage(error.status));
+        return;
       }
-      ids.forEach((id) => errorResponse(id, requestFailureMessage(error)));
+      const message = requestFailureMessage(error);
+      ids.forEach((id) => errorResponse(id, message));
     }
   }
 

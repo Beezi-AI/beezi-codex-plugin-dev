@@ -392,7 +392,9 @@ function checkpointShortfall(r, entry) {
   if (r.outcome === 'deferred') return `deferred:${orDefault(r.reason, 'unknown')}`;
   if (entry.timeline === true && r.timelineConfirmed !== true) {
     // Every LIVE sender has it; only a sender with no token this run is missing it.
-    return r.timelineConfirmedLive === true ? 'timeline-tokenless' : 'timeline-unconfirmed';
+    if (r.timelineConfirmedLive === true) return 'timeline-tokenless';
+    // Every live sender missing it waits for its workspace's anonymization key on this machine.
+    return r.timelineWithheld === true ? 'timeline-withheld' : 'timeline-unconfirmed';
   }
   if (r.errorsPendingLive === true) return 'errors-unsent';
   return null;
@@ -408,8 +410,11 @@ function checkpointShortfall(r, entry) {
 // retries it, and an error route an older server lacks (404) or a payload it refuses would
 // otherwise stall every run that handles the session. Charged, so the attempt cap still drops it;
 // the error itself stays parked in the session's state for the next checkpoint either way.
+// Facts withheld for a missing anonymization key are charged too: only parked and start-only markers
+// age out, so the cap drops it; the facts cursor stays in state/<id>.facts for the session's next mark.
 const PARKED_SHORTFALLS = {
   'timeline-tokenless': { charge: false },
+  'timeline-withheld': { charge: true },
   'deferred:not-checkpointed': { charge: true },
   'errors-unsent': { charge: true },
 };
@@ -431,8 +436,8 @@ function chargesFor(reason, parked, entry, now) {
 
 // A marker parked as `timeline-tokenless` records the accounts that still owe its timeline
 // (parkUploadDue → `owedKeys`). Until one of them has a token, a run skips its checkpoint — no
-// transcript read, no git, and no re-POST of the timeline to the live senders, whose signature
-// checkpoint cannot seal while a sender is missing. Its due handlers still run (a session-start
+// transcript read, no git, and no new upload for the live senders, which already hold its
+// timeline facts. Its due handlers still run (a session-start
 // marker parked for its timeline must not freeze its session-start work until then); a settled
 // handler settles at once in every later run (they are idempotent), so the marker then owes only
 // its timeline, and an unsettled one is neither work left nor a charged run while parked.

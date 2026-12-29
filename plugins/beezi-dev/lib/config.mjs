@@ -52,6 +52,10 @@ export const ENDPOINTS = Object.freeze({
   sessionsReportBatch: "/sessions/report-batch",
   sessionErrors: "/sessions/errors",
   sessionsTimeline: "/sessions/timeline",
+  // Per-line timeline facts the server builds the timeline from (lib/timeline-facts-upload.mjs);
+  // the live route, and the history route sync and backfill use.
+  sessionsTimelineFacts: "/sessions/timeline-facts",
+  sessionsTimelineFactsHistory: "/sessions/timeline-facts/history",
   // History sync (lib/session-coverage.mjs, G-3-3/G-9-3): /sessions/sync is tracking-policy-aware,
   // and /sessions/coverage answers what the server actually holds. Both are agent-scoped by the
   // X-Beezi-Agent header rather than by the path.

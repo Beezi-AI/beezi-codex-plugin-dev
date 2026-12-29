@@ -15,9 +15,7 @@ import { POST_TIMEOUT_MS } from './http.mjs';
 import { HOOK_TIMEOUT_SEC } from './hooks-install.mjs';
 import { postSessionError, sessionErrorBody } from './session-error-report.mjs';
 import { hidesSessions, markPrivate, privateKinds } from './anonymization.mjs';
-import { computeSessionTimeline, postSessionTimeline, parseTranscript } from './session-timeline-codex.mjs';
-import { handoffPlanText, findPlanPredecessor as _findPlanPredecessor } from './plan-handoff-codex.mjs';
-import { isTimelineUserPrompt } from './timeline-waits-codex.mjs';
+import { deliverTimelineFacts as _deliverTimelineFacts } from './timeline-facts-delivery.mjs';
 import { recordRateLimitObservations } from './rate-limits-codex.mjs';
 import { readChatgptIdentity } from './chatgpt-identity.mjs';
 import { drainRateLimitSnapshots as _drainRateLimitSnapshots } from './usage-report-codex.mjs';
@@ -44,7 +42,7 @@ import {
 import { acquireLock, sessionLock } from './single-instance-lock.mjs';
 import { recordIssue, DIAGNOSTIC_CODES, DIAGNOSTIC_SOURCES } from './diagnostics.mjs';
 import { bindInstallationForSessions } from './installation-binding.mjs';
-import { loadRepoMap, saveRepoMap, upsertRoot, knownOrigin, originFromGitConfig } from './repo-map.mjs';
+import { loadRepoMap, saveRepoMap, upsertRootIfChanged, knownOrigin, originFromGitConfig } from './repo-map.mjs';
 import { mergeIntervals, subtractIntervals, totalMs, claimIntervals } from './active-time.mjs';
 import { probeProjectInstructions } from './project-instructions.mjs';
 import { readAgents as _readAgents, writeAgent as _writeAgent } from './subagent-state.mjs';
@@ -582,7 +580,8 @@ function parkedForTargets(event, senders, sessionId) {
 // the timeline, the rate-limit drain, the queue flush and the installation binding are all left to
 // the upload worker. Once the session lock is released the session is marked due (with `timeline`
 // = `options.emitTimeline`) and the upload trigger is asked to start a worker; the result then
-// carries `uploadDue` (the marker was written) and `uploadTrigger` (the trigger's answer).
+// carries `uploadDue` (the marker was written) and `uploadTrigger` (the trigger's answer). A run
+// that found nothing new carries `unchanged: true`, saved nothing, and hands off only at a turn end.
 // `emitTimeline` still drives the subagent sweep, which is capture, not delivery.
 export async function runCheckpoint(input, deps = {}, options = {}) {
   // RAW, and used exactly once — to derive `sessionId` below. Every DURABLE key here comes from
@@ -694,13 +693,18 @@ export async function runCheckpoint(input, deps = {}, options = {}) {
 // run saved something the worker owes the server — a committed transaction (a child deferral still
 // committed the parent) — or when another writer holds the session. Nothing is marked for a gated
 // session, an unresolvable transcript, no linked account, or a run that failed before its state
-// write: the next hook retries those. The trigger runs even when the mark could not be written,
-// because the queue files alone are work it sees. Both real seams never throw; the catches are for
-// injected ones.
+// write: the next hook retries those. A run that found nothing new (`unchanged`) is owed only at a
+// turn end: the timeline may still be owed for lines another checkpoint (the watcher) already read.
+// The trigger runs even when the mark could not be written, because the queue files alone are work
+// it sees. Both real seams never throw; the catches are for injected ones.
 function handOffUpload(result, ctx) {
   const { deps, options, sessionId, transcript_path, cwd } = ctx;
   if (options.localOnly !== true) return result;
-  const owed = result.lockSkipped === true || result.outcome === 'committed'
+  // shortcut: an unchanged turn end still marks and starts the worker, because the hook cannot
+  // tell an owed timeline from a sent one; record the cursor the timeline was confirmed at if
+  // empty turn ends prove costly.
+  const committed = result.outcome === 'committed' && (result.unchanged !== true || options.emitTimeline === true);
+  const owed = result.lockSkipped === true || committed
     || result.reason === 'child-coverage-unavailable';
   if (!owed) return result;
   let marked = null;
@@ -1030,7 +1034,7 @@ async function runLockedCheckpoint(lock, ctx) {
     // no origin at all may be a remote added mid-session: both are asked again next checkpoint.
     if (r && gitMemo !== null) gitMemo.setRemote(root, r);
     if (!r) r = knownOrigin(root, map);
-    if (r) { upsertRoot(map, root, r); mapDirty = true; }
+    if (r && upsertRootIfChanged(map, root, r)) mapDirty = true;
     remoteCache.set(root, r);
     return r;
   };
@@ -1042,6 +1046,9 @@ async function runLockedCheckpoint(lock, ctx) {
   const state = options.persistState === false
     ? { cursor: 0, sentSessionName: null, anchor: null }
     : loadState(sessionId);
+  // Whether the transaction below has anything of the state's to save (CX-P3). A state file that
+  // does not exist yet is saved even when nothing else moved: the watcher reads its presence.
+  let stateDirty = durable && !fs.existsSync(path.join(stateDir(), `${sessionId}.json`));
   if (durable && deps.runCache == null) gitMemo = createGitMemo(state.gitMemo);
   // G-3-3: a coverage-derived start line is a HARD OVERRIDE, not a comparison. The server is the
   // authority on what actually landed — a local cursor can sit at EOF while the upload was lost,
@@ -1058,8 +1065,8 @@ async function runLockedCheckpoint(lock, ctx) {
     state.coveredIntervals = [];
     // The byte cursor belongs to the line cursor just replaced, so it goes with it.
     applyResumeFields(state, null);
+    stateDirty = true;
   }
-  let stateDirty = false;
   // When the session file is unreadable (name resolves to null), keep the last name we sent rather
   // than overwriting the stored name with null — but only after putting it through the same gate a
   // fresh name passes. Older resolvers stored names they would not produce today: injected context
@@ -1080,15 +1087,9 @@ async function runLockedCheckpoint(lock, ctx) {
   // import starts from a fresh state and reads whole.
   const resume = durable ? resumeFromFields(state) : null;
   const memoTail = typeof transcriptMemo.readTail === 'function' ? transcriptMemo.readTail : undefined;
-  // A turn end reads the whole rollout for the timeline anyway, so read it first and let the delta
-  // resume from that copy in memory: one read of the file per run either way. Not on a local-only
-  // run, which builds no timeline: there the delta's byte-cursor read is the only one.
-  if (resume && memoTail && options.emitTimeline === true && !localOnly) {
-    try { transcriptMemo.readLines(transcript_path); } catch { /* the delta reports it */ }
-  }
   let delta;
   try {
-    // Children read without the memo, so it still holds the parent for the timeline.
+    // Children read without the memo, so it still holds the parent for the facts upload.
     delta = computeDelta(transcript_path, state.cursor, {
       ...resolvers, readLines: transcriptMemo.readLines, readTail: memoTail, resume,
     });
@@ -1099,12 +1100,12 @@ async function runLockedCheckpoint(lock, ctx) {
   const { nextCursor, segments, apiErrorEvents = [], rateLimitObservations = [] } = delta;
 
   // The prompt-derived name, for a session the index has no title for, without a read of its own:
-  // off this run's whole read when it made one (a first run, a turn end), else the name the last
-  // such run saved in state. A state from before that field existed gets one bounded head scan.
+  // off this run's whole read when it made one (a first run), else the name saved in state. With
+  // no name saved yet (none, or one from before the first prompt) it is one bounded head scan.
   // Saved only once the transcript has content, so an empty session still writes no state.
   const rolloutName = () => {
     const whole = typeof transcriptMemo.peek === 'function' ? transcriptMemo.peek(transcript_path) : null;
-    const fromState = !whole && state.rolloutName !== undefined;
+    const fromState = !whole && typeof state.rolloutName === 'string';
     let raw = state.rolloutName;
     if (!fromState) raw = whole ? sessionNameFromRecords(whole.records) : sessionNameFrom(transcript_path);
     // One gate for both answers, the same one the stored sent name above passes: a name an older
@@ -1263,7 +1264,7 @@ async function runLockedCheckpoint(lock, ctx) {
     computeDelta,
     resolvers,
     enqueueSegments,
-    // The import needs the sweep without the timeline POST: past sessions' hook sidecars are
+    // The import needs the sweep without the facts upload: past sessions' hook sidecars are
     // pruned at 14 days, so the rollout-tree sweep is the only way it finds their subagents.
     // An explicit sweepSubagents: false wins over emitTimeline's implied sweep.
     sweep: options.sweepSubagents === true
@@ -1278,15 +1279,17 @@ async function runLockedCheckpoint(lock, ctx) {
       rolloutStartedAt: orDefault(deps.rolloutStartedAt, (p) => startedAtFromMemo(transcriptMemo, p)),
     },
   });
-  if (options.recovery) state.childRecoveryRequired = true;
+  if (options.recovery && state.childRecoveryRequired !== true) {
+    state.childRecoveryRequired = true;
+    stateDirty = true;
+  }
   apiErrorEvents.push(...agentResults.apiErrorEvents);
 
   enqueueSegments(segments, sessionId);
 
-  // Error reports run BEFORE the timeline POST, and both respect the budget. The ordering is
+  // Error reports run BEFORE the timeline facts upload, and both respect the budget. The ordering is
   // deliberate: the cursor advances below whether or not these landed, so an error that misses its
-  // window is unrecoverable, while the timeline is re-derived from the whole transcript every turn
-  // and simply retries. Anything the budget cuts off is parked in state.pendingErrors and drained
+  // window is unrecoverable, while the facts keep a cursor of their own and simply retry. Anything the budget cuts off is parked in state.pendingErrors and drained
   // by the next checkpoint. postSessionError swallows its own failures (never rejects).
   // The history import buffers error reports instead of POSTing them: they are only worth a row
   // once the server has accepted the session's usage, which the import learns per batch, after
@@ -1361,109 +1364,45 @@ async function runLockedCheckpoint(lock, ctx) {
     }
   }
 
-  // The activity timeline is whole-session, so it's re-derived from the full transcript and shipped
-  // only at turn-ends (Stop / SessionEnd) — not on the frequent PostToolUse:Bash path. Skip the POST
-  // when the derived content is identical to the last one we sent (a Stop with no new activity), so
-  // we don't re-upsert the same growing jsonb every turn. Best-effort: a failure must never break the
-  // checkpoint.
+  // The timeline facts of the rollout lines each workspace's server does not hold yet, at turn ends
+  // (Stop, the heartbeat, the rollout watcher) only — not on the frequent PostToolUse path. The
+  // server builds the timeline from them. Best-effort: a failure must never break the checkpoint.
   // `timelineConfirmed` on the result (lib/upload-worker.mjs keeps a session's due marker until it is
-  // true): null when no timeline was asked for; true when every sender has this session's current
-  // timeline — posted now, already sent unchanged, or nothing to send; false otherwise.
-  // `timelineConfirmedLive` is the same answer for the LIVE (tokened) senders only: true with
-  // `timelineConfirmed` false means the only senders missing it had no token this run.
+  // true): null when no timeline was asked for; true when every sender holds this session's facts
+  // (or has nothing more to be sent); false otherwise. `timelineConfirmedLive` is the same answer for
+  // the LIVE (tokened) senders only: true with `timelineConfirmed` false means the only senders
+  // missing them had no token this run. `timelineWithheld`: true when every live sender missing them
+  // waits for its workspace's anonymization key on this machine.
   let timelineConfirmed = null;
   let timelineConfirmedLive = null;
-  // Not on a local-only run: the worker's checkpoint of the due marker builds and posts it.
-  if (options.emitTimeline && !localOnly) {
-    timelineConfirmed = false;
-    timelineConfirmedLive = false;
-    // The live-senders verdict of the most recent postToEverySender call.
-    let lastPostLive = false;
-    // Posts one timeline to every live sender within the remaining budget. True only when every
-    // sender confirmed it: a tokenless sender, a budget that ran out or a failed post makes it false.
-    // A throw propagates to the caller's own best-effort catch.
-    const postToEverySender = async (payload) => {
-      let reportedEverywhere = liveSenders.length === senders.length;
-      lastPostLive = true;
-      for (const session of liveSenders) {
-        const remaining = timeLeft();
-        if (remaining !== null && remaining <= 0) { reportedEverywhere = false; lastPostLive = false; break; }
-        const { reported } = await postSessionTimeline(
-          payload,
-          session,
-          { fetchImpl, ...(remaining === null ? {} : { timeoutMs: Math.min(POST_TIMEOUT_MS, remaining) }) },
-        );
-        if (!reported) { reportedEverywhere = false; lastPostLive = false; }
-      }
-      return reportedEverywhere;
-    };
-
-    try {
-      // The agent map is handed over rather than re-read: ingestSubagents just built it, and its
-      // sweep entries are ones a fresh readAgents would not see.
-      const timeline = computeSessionTimeline(transcript_path, sessionId, {
-        readAgents: () => agentResults.agents,
-        readLines: transcriptMemo.readLines,
-      });
-      if (!(timeline && (timeline.periods.length > 0 || timeline.subagents.length > 0 || timeline.plan_events.length > 0))) {
-        timelineConfirmed = true;
-        timelineConfirmedLive = true;
-      } else {
-        // The sender list is part of the signature, so a newly answered workspace still gets it.
-        const senderSig = senders.map((s) => `${s.key}:${s.tenantId}`).sort().join(',');
-        const sig = `${JSON.stringify(timeline.periods)}|${JSON.stringify(timeline.subagents)}|${JSON.stringify(timeline.plan_events)}|${senderSig}`;
-        if (sig === state.sentTimelineSig) { timelineConfirmed = true; timelineConfirmedLive = true; }
-        // Skipped rather than started when the budget is already gone: the signature is only
-        // recorded on a confirmed send, so the next turn re-derives and retries this same payload.
-        if (sig !== state.sentTimelineSig && (timeLeft() === null || timeLeft() > 0)) {
-          // The signature is machine-level, so it may only be remembered once every sender has
-          // the timeline: sealing it after a partial round would leave the workspaces that missed
-          // out with no timeline until the derived content changed again. A tokenless sender is one.
-          // Only remember the signature on a confirmed send, so a failed post retries next turn.
-          if (await postToEverySender({ sessionId, ...timeline })) {
-            state.sentTimelineSig = sig;
-            stateDirty = true;
-            timelineConfirmed = true;
-          }
-          timelineConfirmedLive = lastPostLive;
-        }
-      }
-    } catch { /* best-effort */ }
-
-    // A session started by accepting a plan with "Yes, clear context" re-posts its PREDECESSOR's
-    // timeline once: Codex writes nothing to the old rollout, so only this session's first prompt
-    // can close the old one's plan-approval wait (computeSessionTimeline appends it). Separate try,
-    // so a failed own-timeline post above does not skip this. The predecessor's lock and state are
-    // never touched: its sentTimelineSig stays stale, and a later recompute re-posting the same
-    // content is harmless. The flag is set once there is nothing (more) to do — a first prompt that is
-    // not a handoff, no predecessor (it finished before this session began, so a miss now is a miss
-    // forever), no timeline — or once every sender confirmed the post; a failed or partial post
-    // retries next turn. No prompt yet decides nothing: the handoff prompt may still be on its way.
-    if (!state.planHandoffPosted && (timeLeft() === null || timeLeft() > 0)) {
+  let timelineWithheld = null;
+  // Not on a local-only run (the worker's checkpoint of the due marker uploads them), nor on one
+  // that keeps no state (the history import).
+  if (options.emitTimeline && !localOnly && durable) {
+    const deliverTimelineFacts = orDefault(deps.deliverTimelineFacts, _deliverTimelineFacts);
+    timelineConfirmedLive = true;
+    let withheldOnly = null;
+    for (const session of liveSenders) {
+      let delivered = null;
       try {
-        const records = parseTranscript(transcript_path, transcriptMemo.readLines);
-        let settled = records.some((r) => r && isTimelineUserPrompt(r));
-        if (settled && handoffPlanText(records) !== null) {
-          const findPredecessor = orDefault(deps.findPlanPredecessor, _findPlanPredecessor);
-          const pred = findPredecessor(transcript_path, records);
-          // The successor is this session, so the predecessor's successor lookup is pointed at this
-          // transcript alone instead of walking the whole sessions directory again.
-          // The id came from a session_meta on disk and keys a timeline post: it must be usable.
-          const predTimeline = pred && isUsableSessionId(pred.sessionId)
-            ? computeSessionTimeline(pred.transcriptPath, pred.sessionId, {
-              // Its own hook sidecars, read-only; an empty map once pruned.
-              readAgents: _readAgents,
-              planHandoff: { listRollouts: () => [transcript_path] },
-            })
-            : null;
-          if (predTimeline) settled = await postToEverySender({ sessionId: pred.sessionId, ...predTimeline });
-        }
-        if (settled) {
-          state.planHandoffPosted = true;
-          stateDirty = true;
-        }
-      } catch { /* best-effort */ }
+        delivered = await deliverTimelineFacts(sessionId, transcript_path, session, {
+          // The merged sidecar+sweep map ingestSubagents just built: sweep entries are ones a fresh
+          // sidecar read would not see.
+          agents: agentResults.agents,
+          readLines: transcriptMemo.readLines,
+          readTail: memoTail,
+          fetchImpl,
+          timeLeft,
+          now,
+        });
+      } catch { delivered = null; }
+      if (!(delivered && delivered.confirmed === true)) {
+        timelineConfirmedLive = false;
+        withheldOnly = withheldOnly !== false && delivered != null && delivered.withheld === true;
+      }
     }
+    timelineConfirmed = timelineConfirmedLive && liveSenders.length === senders.length;
+    timelineWithheld = withheldOnly === true;
   }
 
   // Rate-limit rows the rollout scan queued. Same turn-end gate as the timeline — these are
@@ -1580,12 +1519,20 @@ async function runLockedCheckpoint(lock, ctx) {
   // recomputed next checkpoint, and the server upserts by segmentId, so anything already enqueued is
   // idempotent. Write-up: docs/plans/2026-09-15-comment-archive.md.
   if (skipped.emitFailed || skipped.noRemote) return { ...emptyResult(), outcome: 'failed', reason: 'payload-build-failed' };
+  // CX-P3: nothing to publish and nothing to save — no payload, no child cursor, no state field
+  // moved — so the transaction is skipped: its file, the state write and their fsyncs. A state file
+  // that does not exist yet counts as a change, so the first checkpoint still creates it.
+  const unchanged = !stateDirty && payloads.length === 0 && children.length === 0;
   let committedBoundaries;
   try {
     if (!stillOwnsSession(lock)) return { ...emptyResult(), reason: 'ownership-lost' };
-    const tx = { version: 1, sessionId, payloads, dirs, children, state };
-    if (durable) writeJsonDurable(transactionFile(sessionId), tx);
-    committedBoundaries = commitTransaction(tx, lock, emit, deps, durable, routes);
+    if (unchanged) {
+      committedBoundaries = { parent: state.cursor, children: [] };
+    } else {
+      const tx = { version: 1, sessionId, payloads, dirs, children, state };
+      if (durable) writeJsonDurable(transactionFile(sessionId), tx);
+      committedBoundaries = commitTransaction(tx, lock, emit, deps, durable, routes);
+    }
   } catch {
     skipped.emitFailed += 1;
     return { ...emptyResult(), outcome: 'failed', reason: 'transaction-commit-failed' };
@@ -1626,7 +1573,8 @@ async function runLockedCheckpoint(lock, ctx) {
     enqueued, routedCopies: options.sink ? null : emit.copies,
     flush: skipFlush ? null : mergeFlushResults(flushes), flushes,
     sessionErrors: collectedErrors, skipped, rateLimits, agents: agentResults.agents,
-    childrenSkipped: agentResults.childrenSkipped, timelineConfirmed, timelineConfirmedLive, errorsPendingLive,
+    childrenSkipped: agentResults.childrenSkipped, timelineConfirmed, timelineConfirmedLive, timelineWithheld, errorsPendingLive,
+    ...(unchanged ? { unchanged: true } : {}),
   };
 }
 

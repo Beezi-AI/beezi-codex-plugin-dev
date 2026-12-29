@@ -19,7 +19,8 @@ import { apiOrigin } from './config.mjs';
 // ── the memo ────────────────────────────────────────────────────────────────────────────────
 //
 // The full guard reads one credential blob per linked account, and on Windows each read is a
-// PowerShell spawn of about 1.1 s. One hook asks the guard several times (its own entry check,
+// PowerShell spawn of about 1.1 s. lib/credentials.mjs caches each blob until its control record
+// changes, so a re-read of an unchanged credential is a file read; the memo still saves those. One hook asks the guard several times (its own entry check,
 // then once per account inside getAuthentication), so the answer is remembered for MEMO_TTL_MS.
 // A hit is not blind: it re-runs the credential-free checks (binding, journal, barrier, API
 // origin) and falls back to the full guard unless they still pass — only the reads are saved.
